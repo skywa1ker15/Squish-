@@ -1,0 +1,6 @@
+.godot/
+*.tmp
+/android/
+.import_cache/
+__pycache__/
+*.pyc
