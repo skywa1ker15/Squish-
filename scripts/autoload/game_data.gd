@@ -1,5 +1,5 @@
 extends Node
-## Autoload "GameData" — STUB (owner: meta agent). Static catalog of cosmetics, missions, achievements, daily modifiers.
+## Autoload "GameData" — static catalog of cosmetics, missions, achievements, daily modifiers.
 ##
 ## Item dictionaries (all kinds): {"id", "name", "price": int (coins, 0 = free/default),
 ##   "unlock": "default" | "coins" | "achievement:<id>" | "daily_streak:<n>" | "best_score:<n>", "rarity": "common|rare|epic|legendary"}
@@ -20,16 +20,328 @@ const DEFAULTS := {"skin": "classic", "eyes": "classic", "trail": "goo", "effect
 ## split_frenzy (split cost 15), magnet_storm (more magnets), bouncy (more bounce pads, bouncier walls)
 const MODIFIER_IDS := ["none", "speed", "tiny", "glass", "rich", "split_frenzy", "magnet_storm", "bouncy"]
 
+const RARITIES := ["common", "rare", "epic", "legendary"]
+const RARITY_COLORS := {
+	"common": Color("5ab8ff"), "rare": Color("3fd8b4"), "epic": Color("b26bff"), "legendary": Color("ffb31a"),
+}
+const KIND_NAMES := {"skin": "Skin", "eyes": "Eyes", "trail": "Trail", "effect": "Effect", "theme": "Theme"}
 
-func items(_kind: String) -> Array:
-	return []
+# ------------------------------------------------------------------------------------------------ cosmetics
+# [id, name, rarity, price, unlock, base, secondary, pattern, gloss, translucency, glow]
+const _SKINS := [
+	["classic", "Bubblegum", "common", 0, "default", "ff7eb6", "ffd1e6", "solid", 0.85, 0.30, 0.0],
+	["lime", "Lime Fizz", "common", 100, "coins", "a8ec4f", "1fd6a8", "gradient", 0.85, 0.30, 0.0],
+	["blueberry", "Blueberry", "common", 120, "coins", "5a9dff", "dcefff", "dots", 0.80, 0.30, 0.0],
+	["peach", "Peach Sorbet", "common", 150, "coins", "ffa27a", "fff0de", "stripes", 0.80, 0.25, 0.0],
+	["lemon", "Lemon Drop", "common", 180, "coins", "ffd640", "fff6bd", "solid", 0.95, 0.35, 0.0],
+	["grape", "Grape Jelly", "common", 220, "coins", "a57bff", "e2d3ff", "checker", 0.80, 0.35, 0.0],
+	["mintchip", "Mint Chip", "rare", 350, "coins", "5fe3bf", "4a2e2a", "dots", 0.80, 0.25, 0.0],
+	["cherry", "Cherry Crush", "rare", 400, "coins", "ff4d6d", "ffd3dc", "hearts", 0.90, 0.30, 0.0],
+	["taffy", "Taffy Twist", "rare", 450, "coins", "ff8fd0", "8fe3ff", "swirl", 0.85, 0.25, 0.0],
+	["seaglass", "Sea Glass", "rare", 500, "coins", "4fd6ff", "1f6fe0", "gradient", 0.95, 0.55, 0.1],
+	["zebra", "Zebra Pop", "rare", 600, "coins", "34324a", "fdfbff", "stripes", 0.85, 0.15, 0.0],
+	["moonstone", "Moonstone", "epic", 900, "coins", "ebe6ff", "9d8cff", "marble", 0.95, 0.45, 0.05],
+	["disco", "Disco Diva", "epic", 1100, "coins", "d36bff", "ffe0ff", "glitter", 0.95, 0.30, 0.15],
+	["rainbow", "Rainbow Gummy", "epic", 1300, "coins", "ff6fa8", "ffd23f", "rainbow", 0.90, 0.35, 0.05],
+	["cosmic", "Cosmic Goo", "epic", 1600, "coins", "2c1d66", "ff7ae0", "galaxy", 0.90, 0.30, 0.35],
+	["starlight", "Starlight", "rare", 0, "achievement:combo_25", "3a4bdb", "ffe680", "stars", 0.90, 0.25, 0.2],
+	["ghosty", "Ghosty", "epic", 0, "achievement:nohit_60", "f4f1ff", "c3b8ff", "solid", 0.95, 0.75, 0.15],
+	["magma", "Magma Melt", "epic", 0, "best_score:10000", "ff5a1f", "ffd23f", "lava", 0.80, 0.20, 0.55],
+	["aurora", "Aurora Swirl", "legendary", 0, "daily_streak:5", "7affd6", "b48cff", "swirl", 0.95, 0.45, 0.3],
+	["golden", "Golden Goo", "legendary", 3000, "coins", "ffc933", "fff3b0", "glitter", 1.0, 0.25, 0.4],
+]
+
+# [id, name, rarity, price, unlock]
+const _EYES := [
+	["classic", "Classic", "common", 0, "default"],
+	["sleepy", "Sleepyhead", "common", 100, "coins"],
+	["dot", "Dot Dot", "common", 140, "coins"],
+	["angry", "Grumpy", "rare", 250, "coins"],
+	["heart", "Lovestruck", "rare", 320, "coins"],
+	["star", "Starry-Eyed", "rare", 380, "coins"],
+	["sparkle", "Anime Sparkle", "epic", 650, "coins"],
+	["cyclops", "Cyclops", "epic", 800, "coins"],
+	["shades", "Too Cool", "legendary", 1500, "coins"],
+	["googly", "Googly", "epic", 0, "achievement:regular"],
+]
+
+# [id, name, rarity, price, unlock, colors]
+const _TRAILS := [
+	["goo", "Goo Drip", "common", 0, "default", []],
+	["bubbles", "Bubbles", "common", 150, "coins", ["d9f6ff", "8fd8ff", "ffffff"]],
+	["sparkle", "Sparkle Dust", "common", 200, "coins", ["fff6a8", "ffffff", "ffd23f"]],
+	["snow", "Snowfall", "rare", 300, "coins", ["ffffff", "d8f3ff", "b9e6ff"]],
+	["hearts", "Sweethearts", "rare", 380, "coins", ["ff6fa8", "ff9ec7", "ffd1e6"]],
+	["stars", "Shooting Stars", "rare", 480, "coins", ["ffe680", "fff7d1", "ffc94d"]],
+	["pixel", "8-Bit", "epic", 700, "coins", ["7dff8a", "3dfcff", "ff5ea8"]],
+	["flame", "Fire Tail", "epic", 900, "coins", ["ffe14d", "ff8a2b", "ff3d3d"]],
+	["neon", "Neon Glow", "epic", 0, "achievement:combo_50", ["3dfcff", "ff4ff8", "b26bff"]],
+	["rainbow", "Rainbow Road", "legendary", 0, "best_score:20000", ["ff5e7e", "ffb13b", "ffe14d", "5ee08a", "4fc3ff", "a37bff"]],
+]
+
+# [id, name, rarity, price, unlock]
+const _EFFECTS := [
+	["pop", "Juicy Pop", "common", 0, "default"],
+	["confetti", "Confetti", "common", 150, "coins"],
+	["bubbles", "Fizz", "common", 220, "coins"],
+	["stars", "Star Burst", "rare", 400, "coins"],
+	["hearts", "Love Burst", "rare", 480, "coins"],
+	["fireworks", "Fireworks", "epic", 950, "coins"],
+]
+
+# [id, name, rarity, price, unlock, desc]
+const _THEMES := [
+	["candy", "Candy Land", "common", 0, "default", "Sugar-coated hills and lollipop skies."],
+	["bubble", "Bubble Bath", "common", 250, "coins", "Soap suds, rubber ducks and fizzy pops."],
+	["ocean", "Ocean Deep", "rare", 450, "coins", "Glide past coral and glowing jellyfish."],
+	["jungle", "Jungle Rush", "rare", 600, "coins", "Leafy vines, fireflies and wild greens."],
+	["sunset", "Sunset Boulevard", "rare", 750, "coins", "Warm boulevard glow and palm silhouettes."],
+	["crystal", "Crystal Caves", "epic", 950, "coins", "Shimmering gems deep underground."],
+	["neon", "Neon Nights", "epic", 1200, "coins", "Synthwave grids and buzzing neon signs."],
+	["aurora", "Aurora Peaks", "epic", 1400, "coins", "Dancing northern lights over icy peaks."],
+	["galaxy", "Galaxy Drift", "legendary", 0, "achievement:survive_180", "Float through nebulae and stardust."],
+	["lava", "Lava Lounge", "legendary", 0, "achievement:daily_7", "Bubbling magma and molten grooves."],
+]
+
+# ------------------------------------------------------------------------------------------------ modifiers
+const _MODIFIERS := {
+	"none": ["Classic", "No twists. Just you and the goo.", "star"],
+	"speed": ["Turbo", "The world scrolls 30% faster.", "bolt"],
+	"tiny": ["Tiny Blob", "You are 20% smaller. Squeeze anywhere!", "squeeze"],
+	"glass": ["Glass Goo", "Only 1 heart. Don't get hit!", "heart"],
+	"rich": ["Droplet Rain", "Twice as many droplets to grab.", "drop"],
+	"split_frenzy": ["Split Frenzy", "Splitting costs only 15 energy.", "split"],
+	"magnet_storm": ["Magnet Storm", "Spiky magnets pull from everywhere.", "target"],
+	"bouncy": ["Super Bouncy", "More bounce pads, springier walls.", "sparkle"],
+}
+
+# ------------------------------------------------------------------------------------------------ missions
+## kind: "run" (count within one run), "max" (best value within one run), "total" (cumulative over runs)
+## event names match Progress.track() events, plus end-of-run events: games, score_sum, time_sum, daily, coins_run
+const MISSIONS := [
+	{"id": "droplets_run", "kind": "run", "event": "droplet", "desc": "Collect %s droplets in one run", "targets": [30, 60, 100, 160], "reward": 30, "icon": "drop"},
+	{"id": "rares_run", "kind": "run", "event": "rare", "desc": "Grab %s golden droplets in one run", "targets": [2, 4, 7, 10], "reward": 35, "icon": "coin"},
+	{"id": "splits_run", "kind": "run", "event": "split", "desc": "Split %s times in one run", "targets": [1, 3, 5, 8], "reward": 30, "icon": "split"},
+	{"id": "squeeze_run", "kind": "run", "event": "squeeze_pass", "desc": "Squeeze through %s gaps in one run", "targets": [2, 4, 7, 10], "reward": 35, "icon": "squeeze"},
+	{"id": "bounce_run", "kind": "run", "event": "bounce_pad", "desc": "Bounce on %s pads in one run", "targets": [2, 4, 6, 10], "reward": 30, "icon": "sparkle"},
+	{"id": "multi_run", "kind": "run", "event": "multi", "desc": "Catch %s star droplets in one run", "targets": [1, 2, 3, 4], "reward": 35, "icon": "star"},
+	{"id": "safe_run", "kind": "run", "event": "safe_zone", "desc": "Rest in %s safe bubbles in one run", "targets": [1, 2, 4, 6], "reward": 30, "icon": "heart"},
+	{"id": "hearts_run", "kind": "run", "event": "heart", "desc": "Pick up %s hearts in one run", "targets": [1, 2, 3, 4], "reward": 40, "icon": "heart"},
+	{"id": "merges_run", "kind": "run", "event": "merge", "desc": "Merge back together %s times in one run", "targets": [1, 2, 4, 6], "reward": 30, "icon": "split"},
+	{"id": "score_run", "kind": "max", "event": "score", "desc": "Score %s points in one run", "targets": [800, 2000, 4000, 7000], "reward": 35, "icon": "star"},
+	{"id": "combo_run", "kind": "max", "event": "combo", "desc": "Reach a %sx combo", "targets": [10, 20, 35, 60], "reward": 35, "icon": "bolt"},
+	{"id": "time_run", "kind": "max", "event": "time", "desc": "Survive %s seconds in one run", "targets": [45, 90, 150, 240], "reward": 35, "icon": "clock"},
+	{"id": "nohit_run", "kind": "max", "event": "no_hit_time", "desc": "Go %s seconds without getting hit", "targets": [20, 40, 75, 120], "reward": 40, "icon": "target"},
+	{"id": "coins_run", "kind": "max", "event": "coins_run", "desc": "Earn %s Goo in one run", "targets": [20, 40, 70, 110], "reward": 35, "icon": "coin"},
+	{"id": "droplets_total", "kind": "total", "event": "droplet", "desc": "Collect %s droplets", "targets": [150, 400, 900, 2000], "reward": 40, "icon": "drop"},
+	{"id": "rares_total", "kind": "total", "event": "rare", "desc": "Grab %s golden droplets", "targets": [10, 25, 50, 100], "reward": 40, "icon": "coin"},
+	{"id": "splits_total", "kind": "total", "event": "split", "desc": "Split %s times", "targets": [8, 20, 40, 80], "reward": 40, "icon": "split"},
+	{"id": "squeeze_total", "kind": "total", "event": "squeeze_pass", "desc": "Squeeze through %s gaps", "targets": [10, 25, 50, 100], "reward": 40, "icon": "squeeze"},
+	{"id": "bounce_total", "kind": "total", "event": "bounce_pad", "desc": "Bounce on %s pads", "targets": [10, 25, 50, 90], "reward": 40, "icon": "sparkle"},
+	{"id": "safe_total", "kind": "total", "event": "safe_zone", "desc": "Rest in %s safe bubbles", "targets": [5, 12, 25, 40], "reward": 40, "icon": "heart"},
+	{"id": "multi_total", "kind": "total", "event": "multi", "desc": "Catch %s star droplets", "targets": [5, 12, 25, 50], "reward": 40, "icon": "star"},
+	{"id": "hearts_total", "kind": "total", "event": "heart", "desc": "Pick up %s hearts", "targets": [3, 6, 12, 20], "reward": 40, "icon": "heart"},
+	{"id": "merges_total", "kind": "total", "event": "merge", "desc": "Merge back together %s times", "targets": [5, 12, 25, 50], "reward": 40, "icon": "split"},
+	{"id": "combo10_total", "kind": "total", "event": "combo10", "desc": "Reach a 10x combo %s times", "targets": [2, 4, 8, 15], "reward": 45, "icon": "bolt"},
+	{"id": "milestone_total", "kind": "total", "event": "milestone", "desc": "Pass %s score milestones", "targets": [3, 8, 15, 30], "reward": 40, "icon": "flag"},
+	{"id": "games_total", "kind": "total", "event": "games", "desc": "Play %s games", "targets": [3, 6, 10, 15], "reward": 35, "icon": "play"},
+	{"id": "score_total", "kind": "total", "event": "score_sum", "desc": "Score %s points in total", "targets": [5000, 15000, 40000, 90000], "reward": 45, "icon": "chart"},
+	{"id": "time_total", "kind": "total", "event": "time_sum", "desc": "Play for %s seconds in total", "targets": [180, 480, 900, 1800], "reward": 40, "icon": "clock"},
+	{"id": "daily_total", "kind": "total", "event": "daily", "desc": "Complete %s daily challenges", "targets": [1, 2, 3, 5], "reward": 60, "icon": "calendar"},
+	{"id": "hits_dodge", "kind": "max", "event": "clean_score", "desc": "Score %s points without getting hit", "targets": [500, 1200, 2500, 4500], "reward": 45, "icon": "target"},
+]
+
+# ------------------------------------------------------------------------------------------------ achievements
+## stat refers to a key of Progress.get_stats() (live values include the current run)
+const ACHIEVEMENTS := [
+	{"id": "first_squish", "name": "First Squish", "desc": "Play your first game", "stat": "games_played", "target": 1, "reward": 20},
+	{"id": "regular", "name": "Regular", "desc": "Play 25 games", "stat": "games_played", "target": 25, "reward": 75},
+	{"id": "devotee", "name": "Goo Devotee", "desc": "Play 100 games", "stat": "games_played", "target": 100, "reward": 200},
+	{"id": "score_1k", "name": "Warming Up", "desc": "Score 1,000 points in one run", "stat": "best_score", "target": 1000, "reward": 25},
+	{"id": "score_5k", "name": "High Flyer", "desc": "Score 5,000 points in one run", "stat": "best_score", "target": 5000, "reward": 75},
+	{"id": "score_10k", "name": "Squish Master", "desc": "Score 10,000 points in one run", "stat": "best_score", "target": 10000, "reward": 150},
+	{"id": "score_25k", "name": "Legend of Goo", "desc": "Score 25,000 points in one run", "stat": "best_score", "target": 25000, "reward": 400},
+	{"id": "combo_10", "name": "Combo Starter", "desc": "Reach a 10x combo", "stat": "best_combo", "target": 10, "reward": 25},
+	{"id": "combo_25", "name": "Combo Crafter", "desc": "Reach a 25x combo", "stat": "best_combo", "target": 25, "reward": 75},
+	{"id": "combo_50", "name": "Chain Reaction", "desc": "Reach a 50x combo", "stat": "best_combo", "target": 50, "reward": 150},
+	{"id": "combo_100", "name": "Unstoppable", "desc": "Reach a 100x combo", "stat": "best_combo", "target": 100, "reward": 400},
+	{"id": "drops_500", "name": "Thirsty", "desc": "Collect 500 droplets", "stat": "total_droplets", "target": 500, "reward": 50},
+	{"id": "drops_5000", "name": "Droplet Hoarder", "desc": "Collect 5,000 droplets", "stat": "total_droplets", "target": 5000, "reward": 200},
+	{"id": "rares_50", "name": "Gold Digger", "desc": "Grab 50 golden droplets", "stat": "total_rares", "target": 50, "reward": 100},
+	{"id": "splits_25", "name": "Double Trouble", "desc": "Split 25 times", "stat": "total_splits", "target": 25, "reward": 75},
+	{"id": "splits_250", "name": "Mitosis", "desc": "Split 250 times", "stat": "total_splits", "target": 250, "reward": 200},
+	{"id": "squeeze_50", "name": "Tight Squeeze", "desc": "Squeeze through 50 gaps", "stat": "total_squeezes", "target": 50, "reward": 75},
+	{"id": "bounce_100", "name": "Boing Boing", "desc": "Bounce on 100 pads", "stat": "total_bounces", "target": 100, "reward": 75},
+	{"id": "survive_60", "name": "Survivor", "desc": "Survive 60 seconds in one run", "stat": "longest_run", "target": 60, "reward": 50},
+	{"id": "survive_180", "name": "Marathon", "desc": "Survive 3 minutes in one run", "stat": "longest_run", "target": 180, "reward": 200},
+	{"id": "nohit_60", "name": "Untouchable", "desc": "Go 60 seconds without a hit", "stat": "best_no_hit", "target": 60, "reward": 150},
+	{"id": "missions_10", "name": "Go-Getter", "desc": "Complete 10 missions", "stat": "missions_completed", "target": 10, "reward": 100},
+	{"id": "missions_50", "name": "Mission Master", "desc": "Complete 50 missions", "stat": "missions_completed", "target": 50, "reward": 300},
+	{"id": "daily_1", "name": "Daily Dabbler", "desc": "Complete a daily challenge", "stat": "daily_completed", "target": 1, "reward": 50},
+	{"id": "daily_7", "name": "Daily Devotee", "desc": "Complete 7 daily challenges", "stat": "daily_completed", "target": 7, "reward": 250},
+	{"id": "collector", "name": "Collector", "desc": "Own 15 cosmetics", "stat": "items_owned", "target": 15, "reward": 150},
+]
+
+const DAILY_LOGIN_COINS := [30, 40, 50, 60, 80, 100, 150]
+
+var _catalog := {}   # kind -> Array[Dictionary]
+var _index := {}     # kind -> {id: Dictionary}
+var _mission_index := {}
+var _ach_index := {}
 
 
-func get_item(_kind: String, id: String) -> Dictionary:
+func _init() -> void:
+	_build()
+
+
+func _build() -> void:
+	var skins: Array = []
+	for s in _SKINS:
+		var d := _base(s[0], s[1], s[2], s[3], s[4])
+		d["base"] = Color(s[5])
+		d["secondary"] = Color(s[6])
+		d["pattern"] = s[7]
+		d["gloss"] = s[8]
+		d["translucency"] = s[9]
+		d["glow"] = s[10]
+		skins.append(d)
+	var eyes: Array = []
+	for e in _EYES:
+		var d := _base(e[0], e[1], e[2], e[3], e[4])
+		d["style"] = e[0]
+		eyes.append(d)
+	var trails: Array = []
+	for t in _TRAILS:
+		var d := _base(t[0], t[1], t[2], t[3], t[4])
+		d["style"] = t[0]
+		var cols: Array[Color] = []
+		for c in t[5]:
+			cols.append(Color(c))
+		d["colors"] = cols
+		trails.append(d)
+	var effects: Array = []
+	for e in _EFFECTS:
+		var d := _base(e[0], e[1], e[2], e[3], e[4])
+		d["style"] = e[0]
+		effects.append(d)
+	var themes: Array = []
+	for t in _THEMES:
+		var d := _base(t[0], t[1], t[2], t[3], t[4])
+		d["desc"] = t[5]
+		themes.append(d)
+	_catalog = {"skin": skins, "eyes": eyes, "trail": trails, "effect": effects, "theme": themes}
+	for k in _catalog:
+		var idx := {}
+		for it in _catalog[k]:
+			idx[it["id"]] = it
+		_index[k] = idx
+	for m in MISSIONS:
+		_mission_index[m["id"]] = m
+	for a in ACHIEVEMENTS:
+		_ach_index[a["id"]] = a
+
+
+func _base(id: String, p_name: String, rarity: String, price: int, unlock: String) -> Dictionary:
+	return {"id": id, "name": p_name, "price": price, "unlock": unlock, "rarity": rarity}
+
+
+func items(kind: String) -> Array:
+	return _catalog.get(kind, [])
+
+
+func get_item(kind: String, id: String) -> Dictionary:
+	var idx: Dictionary = _index.get(kind, {})
+	if idx.has(id):
+		return idx[id]
 	return {"id": id, "name": id.capitalize(), "price": 0, "unlock": "default", "rarity": "common",
 		"base": Color("ff7eb6"), "secondary": Color("ffd1e6"), "pattern": "solid", "gloss": 0.8, "translucency": 0.25, "glow": 0.0,
 		"style": id, "colors": [], "desc": ""}
 
 
+func has_item(kind: String, id: String) -> bool:
+	return (_index.get(kind, {}) as Dictionary).has(id)
+
+
 func modifier_info(id: String) -> Dictionary:
-	return {"id": id, "name": id.capitalize(), "desc": ""}
+	var m: Array = _MODIFIERS.get(id, _MODIFIERS["none"])
+	return {"id": id, "name": m[0], "desc": m[1], "icon": m[2]}
+
+
+func mission_template(id: String) -> Dictionary:
+	return _mission_index.get(id, {})
+
+
+func achievement_info(id: String) -> Dictionary:
+	return _ach_index.get(id, {})
+
+
+func rarity_color(rarity: String) -> Color:
+	return RARITY_COLORS.get(rarity, RARITY_COLORS["common"])
+
+
+## Items whose unlock string equals `unlock` (e.g. "achievement:combo_25").
+func items_with_unlock(unlock: String) -> Array:
+	var out: Array = []
+	for k in KINDS:
+		for it in items(k):
+			if it["unlock"] == unlock:
+				out.append({"kind": k, "id": it["id"]})
+	return out
+
+
+## Human-readable requirement for a locked item.
+func unlock_text(item: Dictionary) -> String:
+	var u := str(item.get("unlock", "default"))
+	if u == "coins":
+		return "%s Goo" % format_int(int(item.get("price", 0)))
+	if u.begins_with("achievement:"):
+		var a := achievement_info(u.substr(12))
+		if a.is_empty():
+			return "Achievement"
+		return "Achievement: %s" % a["name"]
+	if u.begins_with("daily_streak:"):
+		return "Daily challenge streak of %s days" % u.substr(13)
+	if u.begins_with("best_score:"):
+		return "Score %s in one run" % format_int(int(u.substr(11)))
+	return "Free"
+
+
+func short_unlock_text(item: Dictionary) -> String:
+	var u := str(item.get("unlock", "default"))
+	if u.begins_with("achievement:"):
+		return "Achievement"
+	if u.begins_with("daily_streak:"):
+		return "%s-day streak" % u.substr(13)
+	if u.begins_with("best_score:"):
+		return "Score %s" % compact_int(int(u.substr(11)))
+	return unlock_text(item)
+
+
+static func format_int(n: int) -> String:
+	var neg := n < 0
+	var s := str(absi(n))
+	var out := ""
+	while s.length() > 3:
+		out = "," + s.substr(s.length() - 3) + out
+		s = s.substr(0, s.length() - 3)
+	return ("-" if neg else "") + s + out
+
+
+static func compact_int(n: int) -> String:
+	if n >= 1000000:
+		return "%.1fM" % (n / 1000000.0)
+	if n >= 10000:
+		return "%dk" % int(n / 1000)
+	if n >= 1000:
+		var k := n / 1000.0
+		return ("%dk" % int(k)) if is_equal_approx(k, roundf(k)) else ("%.1fk" % k)
+	return str(n)
+
+
+static func format_time(seconds: float) -> String:
+	var s := int(seconds)
+	if s >= 3600:
+		return "%dh %02dm" % [s / 3600, (s / 60) % 60]
+	if s >= 60:
+		return "%dm %02ds" % [s / 60, s % 60]
+	return "%ds" % s

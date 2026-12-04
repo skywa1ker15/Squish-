@@ -2,7 +2,8 @@ extends SceneTree
 ## Loads every .gd under res://scripts and res://tests to surface parse/compile errors.
 ## Usage: godot --headless --path . -s res://tests/parse_all.gd
 
-func _init() -> void:
+func _initialize() -> void:
+	await process_frame
 	var files: Array[String] = []
 	_collect("res://scripts", files)
 	var bad := 0
