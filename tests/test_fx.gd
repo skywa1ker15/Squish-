@@ -43,6 +43,7 @@ func _initialize() -> void:
 	await _test_background()
 	await _test_overlay()
 	await _test_fx()
+	await _test_fx_new()
 	await _test_previews()
 	print("FX TESTS DONE: %d failure(s)" % fails)
 	quit(1 if fails > 0 else 0)
@@ -80,29 +81,87 @@ func _test_styles() -> void:
 	check(ThemeStyles.get_style("nope").id == "candy", "unknown theme falls back to candy")
 
 
+func _holders(bg: GameBackground) -> Array:
+	var out: Array = []
+	for c in bg.get_children():
+		if c is Control and c.has_meta("amb") and not c.is_queued_for_deletion():
+			out.append(c)
+	return out
+
+
+func _live_svs(bg: GameBackground) -> int:
+	var n := 0
+	for c in bg.get_children():
+		if c is SubViewport and (c as SubViewport).render_target_update_mode != SubViewport.UPDATE_DISABLED:
+			n += 1
+	return n
+
+
 func _test_background() -> void:
 	var bg := GameBackground.new()
 	get_root().add_child(bg)
 	await frames(2)
 	check(bg.layer == -10, "background layer -10")
+	var fg_ok := true
+	var ev_ok := true
 	for id in ThemeStyles.IDS:
 		bg.set_theme(id, false)
+		check(bg.is_transitioning() or id == "candy", "set_theme(%s) starts the cross-wipe" % id)
 		for i in 20:
 			bg.set_scroll(float(i) * 6.0, 1.0)
 			await process_frame
 		check(bg.theme_id == id, "background switched to %s" % id)
+		var hs := _holders(bg)
+		var fg: Node2D = (hs[hs.size() - 1] as Control).get_meta("fg")
+		if fg.near_count() <= 0 or fg.near_count() > fg.MAX_NEAR:
+			fg_ok = false
+		fg.trigger_event()
+		await frames(2)
+		if fg.active_agents() <= 0:
+			ev_ok = false
+	check(fg_ok, "every theme has a near parallax layer within budget")
+	check(ev_ok, "every theme has a creature / event fly-by")
 	await frames(70)
-	var holders := 0
+	var holders := _holders(bg)
 	var amb_max := 0
-	for c in bg.get_children():
-		if c is Control and not c.is_queued_for_deletion():
-			holders += 1
-			var amb: Node2D = c.get_meta("amb")
-			amb_max = maxi(amb_max, amb.particle_count())
-	check(holders == 1, "cross-fade leaves exactly one background (%d)" % holders)
+	for c in holders:
+		var amb: Node2D = c.get_meta("amb")
+		amb_max = maxi(amb_max, amb.particle_count())
+	check(holders.size() == 1, "cross-fade leaves exactly one background (%d)" % holders.size())
+	check(not bg.is_transitioning(), "transition finished after ~1 s")
 	check(amb_max > 0 and amb_max <= 68, "ambient particle count within budget (%d)" % amb_max)
+	check(_live_svs(bg) == 1, "only the current theme renders when idle (%d)" % _live_svs(bg))
+	# beat pulse + fever
+	bg.pulse(1.0)
+	bg.set_fever(true)
+	await frames(30)
+	check(bg.is_fever() and bg._fever > 0.5, "fever fades in (%.2f)" % bg._fever)
+	check(bg._pulse < 0.6, "pulse decays (%.2f)" % bg._pulse)
+	bg.set_fever(false)
+	await frames(80)
+	check(bg._fever == 0.0 and bg._pulse == 0.0, "fever + pulse settle back to 0")
+	# hidden background stops rendering its SubViewports
+	bg.visible = false
+	await frames(1)
+	check(_live_svs(bg) == 0, "hidden background renders nothing")
+	bg.visible = true
+	await frames(1)
+	check(_live_svs(bg) == 1, "shown again renders the theme")
+	# quality scaling: low quality ~40 % ambient particles, lower background resolution
+	var amb0: Node2D = (_holders(bg)[0] as Control).get_meta("amb")
+	var n_hi: int = amb0.particle_count()
+	var sv_hi: Vector2i = (bg.get_child(0) as SubViewport).size
+	Tuning.quality = 0
+	await frames(3)
+	var n_lo: int = amb0.particle_count()
+	var sv_lo: Vector2i = (bg.get_child(0) as SubViewport).size
+	check(n_lo <= int(ceil(n_hi * 0.5)) and n_lo >= 4, "quality 0 scales ambient particles (%d -> %d)" % [n_hi, n_lo])
+	check(sv_lo.x < sv_hi.x and sv_hi.x <= int(ceil(bg._view.x * 0.5)), "background renders at reduced resolution (%s -> %s)" % [sv_hi, sv_lo])
+	Tuning.quality = 2
+	await frames(2)
 	bg.set_theme("lava", true)
 	await frames(2)
+	check(_holders(bg).size() == 1 and not bg.is_transitioning(), "instant theme change")
 	bg.queue_free()
 	await frames(2)
 
@@ -113,26 +172,45 @@ func _test_overlay() -> void:
 	await frames(2)
 	check(ov.layer == 5, "overlay layer 5")
 	var all_ignore := true
+	var screen_reads := false
 	for c in ov.get_children():
 		if c is Control and (c as Control).mouse_filter != Control.MOUSE_FILTER_IGNORE:
 			all_ignore = false
+		if c is CanvasItem and (c as CanvasItem).material is ShaderMaterial:
+			var code: String = ((c as CanvasItem).material as ShaderMaterial).shader.code
+			if code.contains("hint_screen_texture") or code.contains("SCREEN_TEXTURE"):
+				screen_reads = true
 	check(all_ignore, "overlay controls ignore the mouse")
+	check(not screen_reads, "overlay never reads the screen texture")
+	check(ov.get_children().size() == 1, "overlay is a single pass (%d nodes)" % ov.get_children().size())
+	check(not ov.get_state().visible, "idle overlay is hidden (0 draw calls)")
 	ov.flash(Color(1, 1, 1, 0.8), 0.2)
 	ov.damage_pulse()
 	ov.set_slowmo(1.0)
 	ov.set_safe(1.0)
+	ov.set_fever(1.0)
+	ov.zone_wipe(Color("5ef2d0"))
 	ov.set_theme("galaxy")
 	await frames(5)
 	var s: Dictionary = ov.get_state()
-	check(s.damage > 0.0 and s.flash > 0.0 and s.slowmo > 0.0, "overlay effects active")
+	check(s.damage > 0.0 and s.flash > 0.0 and s.slowmo > 0.0 and s.visible, "overlay effects active + visible")
+	check(s.wipe >= 0.0 and s.fever > 0.0, "zone wipe + fever rim running")
 	var t0 := Time.get_ticks_msec()
-	while Time.get_ticks_msec() - t0 < 900:
+	while Time.get_ticks_msec() - t0 < 1000:
 		await process_frame
 	s = ov.get_state()
 	check(s.damage == 0.0 and s.flash == 0.0, "damage + flash decay on real time")
-	check(s.slowmo > 0.95 and s.safe > 0.95, "slowmo/safe follow targets")
+	check(s.slowmo > 0.95 and s.safe > 0.95 and s.fever > 0.95, "slowmo/safe/fever follow targets")
+	check(s.wipe < 0.0, "zone wipe finishes")
 	ov.set_slowmo(0.0)
+	ov.set_safe(0.0)
+	ov.set_fever(0.0)
+	t0 = Time.get_ticks_msec()
+	while Time.get_ticks_msec() - t0 < 600:
+		await process_frame
+	check(not ov.get_state().visible, "overlay hides itself once everything faded")
 	ov.reset()
+
 	check(ov.get_state().slowmo == 0.0, "overlay reset")
 	ov.queue_free()
 	await frames(2)
@@ -181,6 +259,80 @@ func _test_fx() -> void:
 	check(fx.is_idle(), "all effects expire")
 	fx.clear()
 	check(fx.particle_count() == 0, "clear empties the pool")
+	fx.queue_free()
+	await frames(2)
+
+
+func _test_fx_new() -> void:
+	var fx := FxLayer.new()
+	get_root().add_child(fx)
+	await frames(1)
+	var p := Vector2(360, 640)
+	check(FxLayer.KIND_IDS.has("streak") and FxLayer.KIND_IDS.has("chunk"), "new particle kinds registered")
+	fx.near_miss(p)
+	check(fx.particle_count() >= 8 and fx._rings.size() >= 2, "near_miss: speed lines + shockwave (%d)" % fx.particle_count())
+	fx.clear()
+	fx.dash_burst(p, Vector2(0.3, -1.0), Color("ff6fa8"))
+	var sq_ring := false
+	for r in fx._rings:
+		if float(r.sq) < 1.0:
+			sq_ring = true
+	check(fx.particle_count() >= 15 and sq_ring, "dash_burst: directional shockwave + streaks + goo (%d)" % fx.particle_count())
+	fx.dash_burst(p, Vector2.ZERO, Color.WHITE)
+	fx.clear()
+	fx.smash(p, Color("7dffc4"))
+	var chunks := 0
+	for i in FxLayer.MAX_PARTICLES:
+		if fx._life[i] > 0.0 and fx._kind[i] == FxLayer.K_CHUNK:
+			chunks += 1
+	check(chunks >= 6 and fx._rings.size() >= 2, "smash: impact debris + double shockwave (%d chunks)" % chunks)
+	fx.clear()
+	fx.zone_transition(Color("5ef2d0"))
+	await frames(40)
+	check(fx.particle_count() >= 30, "zone_transition sweeps sparkles down the screen (%d)" % fx.particle_count())
+	fx.clear()
+	# fever aura: called every frame, must stay ~free (rate-limited sparks, no rings / allocations)
+	var maxp := 0
+	for i in 120:
+		fx.fever_aura(p + Vector2(sin(i * 0.1) * 40.0, 0), 56.0)
+		await process_frame
+		maxp = maxi(maxp, fx.particle_count())
+	check(maxp > 0 and maxp <= 16, "fever_aura is rate limited (max %d live sparks)" % maxp)
+	check(fx._rings.is_empty() and fx._aura_a > 0.9, "fever_aura draws from state only")
+	await frames(60)
+	check(fx._aura_a == 0.0 and fx.is_idle(), "fever aura fades out when calls stop")
+	# split blobs: one aura per call per frame
+	for i in 20:
+		fx.fever_aura(p, 50.0)
+		fx.fever_aura(p + Vector2(200, 0), 40.0)
+		await process_frame
+	check(fx._aura_al[0] > 0.9 and fx._aura_al[1] > 0.9 and fx._aura_pos[1].x > p.x + 150.0, "fever_aura drives one aura per blob")
+	fx.clear()
+	# fever plough-through: rapid smashes get lighter so the budget stays flat
+	fx.smash(p, Color.WHITE)
+	var one := fx.particle_count()
+	for i in 9:
+		fx.smash(p, Color.WHITE)
+	check(fx.particle_count() < one * 6, "rapid smashes are budgeted (%d after 10, %d for one)" % [fx.particle_count(), one])
+	await frames(70)
+	check(fx.particle_count() == 0 and fx._life[0] == 0.0, "dense particle pool drains to empty")
+	fx.clear()
+	# quality scaling
+	fx.celebrate(p, 3)
+	var n_hi := fx.particle_count()
+	fx.clear()
+	Tuning.quality = 0
+	fx.celebrate(p, 3)
+	var n_lo := fx.particle_count()
+	await frames(2)
+	check(n_lo > 0 and n_lo <= int(n_hi * 0.5), "quality 0 emits ~40%% particles (%d vs %d)" % [n_lo, n_hi])
+	check(not fx._glow.visible, "quality 0 disables the additive glow pass")
+	Tuning.quality = 2
+	await frames(1)
+	check(fx._glow.visible, "glow pass back on at high quality")
+	fx.clear()
+	# batching: every sprite comes from the shared atlas; text lives on its own child
+	check(fx.get_child_count() == 2, "FxLayer = body + Glow + Text canvas items only")
 	fx.queue_free()
 	await frames(2)
 

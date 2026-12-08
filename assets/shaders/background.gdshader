@@ -3,6 +3,7 @@ shader_type canvas_item;
 // Coordinates: p.x in [0, aspect], p.y in [0, 1] (top -> bottom), normalised by the rect height.
 // `scroll` (px) drives parallax: a layer with factor f samples y - scroll/size.y * f.
 // Everything is calm & low-contrast in the centre column so gameplay stays readable.
+// In game this renders into a low-res SubViewport (GameBackground) and is upscaled by bg_composite.gdshader.
 
 uniform int mode = 0;
 uniform vec4 c_top : source_color = vec4(1.0, 0.7, 0.82, 1.0);
@@ -14,6 +15,7 @@ uniform float scroll = 0.0;
 uniform float speed = 0.0;
 uniform float time_offset = 0.0;
 uniform float corner_radius = 0.0;   // px, > 0 rounds the rect (theme previews)
+uniform int lod = 2;                 // detail level = Tuning.quality (0 drops secondary layers / octaves)
 
 float hash12(vec2 p) {
 	vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -152,6 +154,7 @@ vec3 m_candy(vec2 p, float A, float s, float t, float px) {
 	col = mix(col, c_accent.rgb, (1.0 - smoothstep(0.0, 0.01, abs(dd - r + 0.008))) * on * 0.25);
 	// cotton-candy clouds puffing in from both sides (two layers, scalloped puffs)
 	for (int i = 0; i < 2; i++) {
+		if (lod == 0 && i == 0) { continue; }
 		float fi = float(i);
 		float fac = 0.18 + fi * 0.16;
 		vec2 cq = vec2(p.x, y - s * fac);
@@ -209,7 +212,9 @@ vec3 m_bubble(vec2 p, float A, float s, float t, float px) {
 	// soft light from above
 	col = screen_blend(col, vec3(1.0), 0.25 * smoothstep(0.45, 0.0, y));
 	// soap bubbles: far (small, faint) and mid layer
-	col = bubble_layer(col, p, 0.16, s, 0.18, 0.012, t, 1.0, 0.25, px);
+	if (lod > 0) {
+		col = bubble_layer(col, p, 0.16, s, 0.18, 0.012, t, 1.0, 0.25, px);
+	}
 	col = bubble_layer(col, p, 0.30, s, 0.32, 0.02, t, 7.0, 0.38, px);
 	return col;
 }
@@ -277,17 +282,20 @@ vec3 m_ocean(vec2 p, float A, float s, float t, float px) {
 	rays = pow(rays, 3.0) * smoothstep(0.85, 0.0, y);
 	col = mix(col, c_accent.rgb, rays * 0.16);
 	// caustics shimmer (top half)
-	vec2 cq = vec2(p.x * 13.0, (y - s * 0.15) * 13.0);
-	cq += 0.6 * vec2(sin(cq.y * 0.7 + t * 0.4), cos(cq.x * 0.6 + t * 0.35));
-	vec2 vo = voronoi(cq, t * 0.6);
-	float cvar = smoothstep(0.3, 0.7, fbm(cq * 0.15 + t * 0.05, 2));
-	float caus = (1.0 - smoothstep(0.0, 0.14, vo.y)) * (0.25 + 0.75 * cvar);
-	col += c_accent.rgb * caus * 0.06 * smoothstep(0.5, 0.0, y);
+	if (lod > 0 && y < 0.55) {
+		vec2 cq = vec2(p.x * 13.0, (y - s * 0.15) * 13.0);
+		cq += 0.6 * vec2(sin(cq.y * 0.7 + t * 0.4), cos(cq.x * 0.6 + t * 0.35));
+		vec2 vo = voronoi(cq, t * 0.6);
+		float cvar = smoothstep(0.3, 0.7, fbm(cq * 0.15 + t * 0.05, 2));
+		float caus = (1.0 - smoothstep(0.0, 0.14, vo.y)) * (0.25 + 0.75 * cvar);
+		col += c_accent.rgb * caus * 0.06 * smoothstep(0.5, 0.0, y);
+	}
 	// drifting particulate haze
-	float haze = fbm(vec2(p.x * 2.0, (y - s * 0.25) * 2.0 + t * 0.02), 4);
+	float haze = fbm(vec2(p.x * 2.0, (y - s * 0.25) * 2.0 + t * 0.02), lod > 1 ? 3 : 2);
 	col = mix(col, c_accent2.rgb * 0.6 + col * 0.4, smoothstep(0.5, 0.8, haze) * 0.14);
 	// kelp forest silhouettes swaying at the sides
 	for (int i = 0; i < 4; i++) {
+		if (lod == 0 && i >= 2) { break; }
 		float fi = float(i);
 		float side = mod(fi, 2.0);
 		float bx = mix(0.03 + fi * 0.025, A - 0.03 - fi * 0.025, side);
@@ -313,10 +321,10 @@ vec3 m_galaxy(vec2 p, float A, float s, float t, float px) {
 	// milky-way band across the screen
 	float band = exp(-pow((p.x - A * 0.5) * 1.1 + (q.y - 0.5 - 0.0 * t) * 0.55 - 0.08 * sin(q.y * 3.0), 2.0) * 7.0);
 	vec2 wq = q * 2.2 + vec2(t * 0.008, -t * 0.004);
-	float w1 = fbm(wq, 4);
-	float n = fbm(wq * 1.3 + vec2(w1 * 1.8, -w1), 5);
+	float w1 = fbm(wq, lod > 1 ? 4 : 3);
+	float n = fbm(wq * 1.3 + vec2(w1 * 1.8, -w1), lod > 1 ? 4 : 3);
 	float neb = smoothstep(0.35, 0.85, n) * (0.35 + band * 0.9);
-	float dust = smoothstep(0.55, 0.75, fbm(wq * 2.5 + 7.0, 3));
+	float dust = lod > 0 ? smoothstep(0.55, 0.75, fbm(wq * 2.5 + 7.0, 2)) : 0.0;
 	col += c_accent.rgb * pow(neb, 1.6) * 0.55;
 	col += c_accent2.rgb * smoothstep(0.4, 0.95, w1) * (0.15 + band * 0.35) * 0.6;
 	col += vec3(1.0, 0.55, 0.85) * pow(neb, 3.0) * 0.18;
@@ -402,13 +410,22 @@ vec3 m_jungle(vec2 p, float A, float s, float t, float px) {
 	float sh = pow(0.5 + 0.5 * sin(rx * 26.0 + t * 0.12) * sin(rx * 11.0 - 1.0), 4.0);
 	col = screen_blend(col, c_accent.rgb, sh * 0.16 * smoothstep(1.0, 0.0, y));
 	// dappled bokeh
-	float bk = fbm(vec2(p.x * 5.0, (y - s * 0.2) * 5.0) + t * 0.05, 3);
-	col = screen_blend(col, c_accent.rgb, smoothstep(0.62, 0.8, bk) * 0.12);
-	// leaf layers (far -> near)
+	if (lod > 0) {
+		float bk = fbm(vec2(p.x * 5.0, (y - s * 0.2) * 5.0) + t * 0.05, 2);
+		col = screen_blend(col, c_accent.rgb, smoothstep(0.62, 0.8, bk) * 0.12);
+	}
+	// leaf layers (far -> near); leaves only live near the side edges, skip the centre column
+	float side_d = min(p.x, A - p.x);
 	vec3 far_c = mix(c_top.rgb, c_bottom.rgb, 0.45) * vec3(0.85, 0.95, 0.9);
-	col = leaf_layer(col, p, A, s, 0.12, 0.16, 0.20, 0.045, mix(far_c, c_top.rgb, 0.25), t, 1.0, px);
-	col = leaf_layer(col, p, A, s, 0.22, 0.22, 0.16, 0.05, mix(c_accent2.rgb * 0.95, col, 0.2), t * 1.1, 4.0, px);
-	col = leaf_layer(col, p, A, s, 0.38, 0.30, 0.135, 0.055, c_bottom.rgb * 0.78, t * 1.2, 8.0, px);
+	if (lod > 1 && side_d < 0.24) {
+		col = leaf_layer(col, p, A, s, 0.12, 0.16, 0.20, 0.045, mix(far_c, c_top.rgb, 0.25), t, 1.0, px);
+	}
+	if (lod > 0 && side_d < 0.2) {
+		col = leaf_layer(col, p, A, s, 0.22, 0.22, 0.16, 0.05, mix(c_accent2.rgb * 0.95, col, 0.2), t * 1.1, 4.0, px);
+	}
+	if (side_d < 0.17) {
+		col = leaf_layer(col, p, A, s, 0.38, 0.30, 0.135, 0.055, c_bottom.rgb * 0.78, t * 1.2, 8.0, px);
+	}
 	// humid haze toward the bottom
 	col = mix(col, c_bottom.rgb * 1.1, 0.12 * smoothstep(0.6, 1.0, y));
 	return col;
@@ -482,8 +499,13 @@ vec3 m_crystal(vec2 p, float A, float s, float t, float px) {
 	// shards: far (dim) and near
 	vec3 c1 = mix(c_accent2.rgb, c_bottom.rgb, 0.45);
 	vec3 c2 = mix(vec3(0.85, 0.65, 1.0), c_top.rgb, 0.3);
-	col = shard_layer(col, p, A, s, 0.14, 0.13, 0.2, 0.03, mix(c1, col, 0.35), t, 2.0, px, 0.6);
-	col = shard_layer(col, p, A, s, 0.3, 0.2, 0.17, 0.042, c2, t, 6.0, px, 0.9);
+	float side_d = min(p.x, A - p.x);
+	if (lod > 0 && side_d < 0.26) {
+		col = shard_layer(col, p, A, s, 0.14, 0.13, 0.2, 0.03, mix(c1, col, 0.35), t, 2.0, px, 0.6);
+	}
+	if (side_d < 0.24) {
+		col = shard_layer(col, p, A, s, 0.3, 0.2, 0.17, 0.042, c2, t, 6.0, px, 0.9);
+	}
 	return col;
 }
 
@@ -511,6 +533,7 @@ vec3 m_sunset(vec2 p, float A, float s, float t, float px) {
 	col = mix(col, sunc, sun);
 	// layered clouds drifting with the scroll
 	for (int i = 0; i < 3; i++) {
+		if (lod == 0 && i == 0) { continue; }
 		float fi = float(i);
 		float fac = 0.05 + fi * 0.05;
 		vec2 cq = vec2(p.x * (2.0 - fi * 0.3) + t * (0.01 + fi * 0.006), (y - s * fac) * (6.0 - fi));
@@ -554,7 +577,7 @@ vec3 m_aurora(vec2 p, float A, float s, float t, float px) {
 		float dy = ay - cy;
 		// bright lower edge, long soft fade upward
 		float body = (dy < 0.0) ? exp(dy * (5.5 - fi * 1.5)) : exp(-dy * 38.0);
-		float rays = fbm(vec2(p.x * 26.0 + sin(ay * 4.0 + t * 0.3) * 1.5 + t * 0.12 * (fi + 1.0), ay * 1.5), 3);
+		float rays = fbm(vec2(p.x * 26.0 + sin(ay * 4.0 + t * 0.3) * 1.5 + t * 0.12 * (fi + 1.0), ay * 1.5), lod > 1 ? 3 : 2);
 		rays = 0.35 + 0.9 * smoothstep(0.3, 0.8, rays);
 		float fold = 0.6 + 0.4 * sin(p.x * 9.0 - t * 0.4 + fi * 3.0);
 		vec3 ac = mix(c_accent.rgb, c_accent2.rgb, smoothstep(-0.02, -0.22, dy));
@@ -588,14 +611,19 @@ vec3 m_lava(vec2 p, float A, float s, float t, float px) {
 	// heat shimmer
 	q.x += 0.003 * sin(q.y * 50.0 + t * 3.0);
 	// cracked obsidian crust: plates with glowing magma in the cracks
-	vec2 wq = q * 4.2 + 0.9 * vec2(fbm(q * 2.5 + t * 0.03, 3), fbm(q * 2.5 + 4.0 - t * 0.03, 3));
+	vec2 wq = q * 4.2;
+	if (lod > 1) {
+		wq += 0.9 * vec2(fbm(q * 2.5 + t * 0.03, 2), fbm(q * 2.5 + 4.0 - t * 0.03, 2));
+	} else {
+		wq += 0.35 * vec2(sin(q.y * 9.0 + t * 0.2), sin(q.x * 8.0 - t * 0.17));
+	}
 	vec2 vo = voronoi(wq, t * 0.08);
 	float heat = smoothstep(0.32, 0.68, fbm(q * 2.2 + vec2(0.0, t * 0.04) + 11.0, 3));
 	float crack = vo.y / (0.35 + 0.65 * heat);
 	float side = 0.4 + 0.6 * smoothstep(0.06, 0.24, abs(p.x - A * 0.5));
 	float deep = 0.5 + 0.5 * smoothstep(0.1, 1.0, y);
 	float flick = 0.85 + 0.15 * sin(t * 2.2 + vo.x * 9.0 + q.y * 12.0);
-	float plate = fbm(q * 18.0, 3);
+	float plate = fbm(q * 18.0, lod > 1 ? 2 : 1);
 	vec3 crust = col * (0.8 + 0.35 * plate) * (0.75 + 0.25 * vo.x);
 	// plates are lit by the magma around them
 	crust += c_accent.rgb * (1.0 - smoothstep(0.0, 0.35, crack)) * 0.10 * deep;
@@ -609,8 +637,10 @@ vec3 m_lava(vec2 p, float A, float s, float t, float px) {
 	float pool = smoothstep(0.6, 1.08, y);
 	col += c_accent.rgb * pool * (0.32 + 0.08 * sin(t * 1.3 + p.x * 6.0));
 	col += c_accent2.rgb * pow(pool, 3.0) * 0.22;
-	float hz = fbm(vec2(p.x * 3.0, y * 2.0 + t * 0.15), 3);
-	col += c_accent.rgb * smoothstep(0.55, 0.85, hz) * 0.06;
+	if (lod > 0) {
+		float hz = fbm(vec2(p.x * 3.0, y * 2.0 + t * 0.15), 2);
+		col += c_accent.rgb * smoothstep(0.55, 0.85, hz) * 0.06;
+	}
 	// dark vignette at the top: smoky ceiling
 	col *= 0.7 + 0.3 * smoothstep(0.0, 0.25, y);
 	return col;

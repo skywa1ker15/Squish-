@@ -1,5 +1,11 @@
 extends RefCounted
-## Shared FX resources: soft glow texture, additive material, unit shapes (built once, reused by all FX nodes).
+## Shared FX resources: soft glow texture, additive material, unit shapes (built once, reused by all FX nodes),
+## and the sprite-atlas draw helpers. All FX systems draw every sprite from ONE atlas texture
+## (scripts/fx/atlas_baker.gd) with draw_texture_rect_region so gl_compatibility batches each canvas item
+## into a single instanced draw call (draw_circle / draw_arc / draw_line each cost a draw call).
+
+const Baker := preload("res://scripts/fx/atlas_baker.gd")
+const PAD := 1.08
 
 static var _glow: GradientTexture2D = null
 static var _add: CanvasItemMaterial = null
@@ -104,3 +110,67 @@ static func apply_bg_params(mat: ShaderMaterial, st: Dictionary) -> void:
 	mat.set_shader_parameter("c_bottom", st.get("bg_bottom", Color.WHITE))
 	mat.set_shader_parameter("c_accent", st.get("bg_accent", Color.WHITE))
 	mat.set_shader_parameter("c_accent2", st.get("bg_accent2", Color.WHITE))
+
+
+# =============================================================================================== atlas sprites
+
+## The baked atlas or null while it is still baking (callers skip drawing for those 1-2 frames).
+static func atlas() -> Texture2D:
+	return Baker.texture
+
+
+static func ensure_atlas(n: Node) -> void:
+	if Baker.texture == null and n.is_inside_tree():
+		Baker.ensure(n.get_tree())
+
+
+## Axis-aligned sprite of visual radius r (no transform; fastest path).
+static func spr(ci: CanvasItem, tex: Texture2D, id: int, p: Vector2, r: float, c: Color) -> void:
+	var h := r * PAD
+	ci.draw_texture_rect_region(tex, Rect2(p.x - h, p.y - h, h * 2.0, h * 2.0), Baker.region(id), c)
+
+
+## Rotated / non-uniformly scaled sprite: half extents (hx, hy) along its local axes, rotated by rot.
+static func spr_xf(ci: CanvasItem, tex: Texture2D, id: int, p: Vector2, rot: float, hx: float, hy: float, c: Color) -> void:
+	ci.draw_set_transform(p, rot, Vector2(hx * PAD, hy * PAD))
+	ci.draw_texture_rect_region(tex, Rect2(-1.0, -1.0, 2.0, 2.0), Baker.region(id), c)
+	ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
+## Crisp ring of centre-line radius rad and line width w (closest of 4 baked thickness ratios).
+## sq < 1 squashes it along the local y axis (rotated by rot) for directional shockwaves.
+static func ring_spr(ci: CanvasItem, tex: Texture2D, p: Vector2, rad: float, w: float, c: Color, rot: float = 0.0, sq: float = 1.0) -> void:
+	var ratio := w / maxf(rad, 0.5)
+	var k := 0
+	var best := 99.0
+	for i in 4:
+		var t: float = Baker.RING_T[i]
+		var e := absf(t / (0.96 - t * 0.5) - ratio)
+		if e < best:
+			best = e
+			k = i
+	var tk: float = Baker.RING_T[k]
+	var h := rad / (0.96 - tk * 0.5)
+	if sq == 1.0 and rot == 0.0:
+		ci.draw_texture_rect_region(tex, Rect2(p.x - h, p.y - h, h * 2.0, h * 2.0), Baker.ring_region(k), c)
+	else:
+		ci.draw_set_transform(p, rot, Vector2(h, h * sq))
+		ci.draw_texture_rect_region(tex, Rect2(-1.0, -1.0, 2.0, 2.0), Baker.ring_region(k), c)
+		ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
+## Soft glow ring (additive layers): centre-line radius rad.
+static func soft_ring(ci: CanvasItem, tex: Texture2D, p: Vector2, rad: float, c: Color) -> void:
+	var h := rad / 0.68 * PAD
+	ci.draw_texture_rect_region(tex, Rect2(p.x - h, p.y - h, h * 2.0, h * 2.0), Baker.region(Baker.SOFT_RING), c)
+
+
+## Particle-count multiplier for Tuning.quality (0: ~40 %, 1: ~70 %, 2: 100 %).
+static func qmul() -> float:
+	var q: int = Tuning.quality
+	return 0.4 if q <= 0 else (0.7 if q == 1 else 1.0)
+
+
+static func ease_out_back(x: float, s: float = 1.70158) -> float:
+	var t := clampf(x, 0.0, 1.0) - 1.0
+	return 1.0 + t * t * ((s + 1.0) * t + s)
