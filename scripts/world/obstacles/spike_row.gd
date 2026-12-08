@@ -45,23 +45,29 @@ func _build() -> void:
 	var top := rect.position.y - sh
 	var bot := rect.end.y + sh
 	height = maxf(absf(top), absf(bot)) * 2.0 + 20.0
+	pivot = rect.get_center()
+	squish_axes = Vector2(0.4, 0.6)
+	breathe = 0.006
+	lean_amt = 0.0
 	skin = Art.build_solid(Art.rrect(rect, corner), style, rseed, {"deco": rect.size.x * rect.size.y > 2500.0})
-
-
-func _draw() -> void:
+	var m := Art.buf()
+	if Tuning.quality >= 1:
+		for r in rows:
+			Art.spike_glow(m, r.a, r.b, r.n, sh, style)
 	for r in rows:
-		Art.spikes(self, r.a, r.b, r.n, sh, style, t)
-	Art.draw_skin(self, skin, "body", t)
+		Art.spikes(m, r.a, r.b, r.n, sh, style)
+	Art.add_skin(m, skin)
+	set_mesh(m)
 
 
-func _draw_glow_back() -> void:
-	Art.draw_skin(glow_back, skin, "glow_back", t)
+func _debris_points() -> PackedVector2Array:
+	var pts := PackedVector2Array()
 	for r in rows:
-		Art.spike_glow(glow_back, r.a, r.b, r.n, sh, style, t)
-
-
-func _draw_glow_front() -> void:
-	Art.draw_skin(glow_front, skin, "glow_front", t)
+		for i in 4:
+			pts.append((r.a as Vector2).lerp(r.b, (float(i) + 0.5) / 4.0) + (r.n as Vector2) * sh * 0.5)
+	if pts.is_empty():
+		pts.append(rect.get_center())
+	return pts
 
 
 func _on_register(cw: CollisionWorld) -> void:

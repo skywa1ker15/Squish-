@@ -1,6 +1,7 @@
 extends "res://scripts/world/obstacles/obstacle_base.gd"
 ## Horizontally moving soft platform. params: x0, x1 (centre travel range), w, h, freq (cycles/s), phase (0..1),
 ## [track] (bool, draw the guide rail; default true).
+## Art: the platform mesh is static; the whole visual slides via vis_shift (no redraw). Track = fixed part.
 
 var x0 := 200.0
 var x1 := 520.0
@@ -10,6 +11,7 @@ var freq := 0.3
 var phase := 0.0
 var track := true
 var skin: Dictionary = {}
+var track_part: Node2D
 
 
 func _build() -> void:
@@ -23,7 +25,39 @@ func _build() -> void:
 	phase = params.get("phase", 0.0)
 	track = params.get("track", true)
 	height = h + 40.0
+	pivot = Vector2.ZERO
+	squish_axes = Vector2(1, 1) if w < 600.0 else Vector2(0, 1)
+	breathe = 0.012
 	skin = Art.build_solid(Art.rrect(Rect2(-w * 0.5, -h * 0.5, w, h), minf(h * 0.5, 22.0)), style, rseed)
+	var m := Art.buf()
+	Art.add_skin(m, skin)
+	if w < 600.0:
+		# direction chevrons on both ends, blinking alternately (GPU pulse)
+		for side: float in [-1.0, 1.0]:
+			for i in 2:
+				m.set_fx(4.0, side * 1.6 + float(i) * 0.8, 0)
+				m.chevron(Vector2(side * (w * 0.5 - 22.0 - i * 12.0), 0), Vector2(side, 0), 11.0, Art.a(Color.WHITE, 0.7), 3.5)
+				m.reset_fx()
+	set_mesh(m)
+	if track_part == null:
+		track_part = Part.new()
+		track_part.material = Art.world_material()
+		add_child(track_part)
+		move_child(track_part, 0)
+	var tm := Art.buf()
+	if track:
+		var lo := minf(x0, x1)
+		var hi := maxf(x0, x1)
+		var c := Art.a(Art.solid_dark(style), 0.35)
+		var a := Vector2(maxf(lo - w * 0.5 + 10.0, 8.0), 0)
+		var b := Vector2(minf(hi + w * 0.5 - 10.0, W - 8.0), 0)
+		var x := a.x
+		while x <= b.x:
+			tm.circle(Vector2(x, 0), 3.0, c, 8)
+			x += 16.0
+	(track_part as Part).mesh = tm
+	track_part.queue_redraw()
+	_animate(0.0)
 
 
 func x_at(time: float) -> float:
@@ -34,30 +68,9 @@ func vx_at(time: float) -> float:
 	return (x1 - x0) * 0.5 * sin(TAU * (freq * time + phase)) * TAU * freq
 
 
-func _draw() -> void:
-	var x := x_at(t)
-	if track:
-		var lo := minf(x0, x1)
-		var hi := maxf(x0, x1)
-		var c := Art.a(Art.solid_dark(style), 0.35)
-		Art.dotted(self, Vector2(maxf(lo - w * 0.5 + 10.0, 8.0), 0), Vector2(minf(hi + w * 0.5 - 10.0, W - 8.0), 0), c, 3.0, 16.0)
-	Art.draw_skin(self, skin, "body", t, Vector2(x, 0))
-	# motion chevrons on the leading end
-	var vx := vx_at(t)
-	var k := clampf(absf(vx) / 220.0, 0.0, 1.0)
-	if k > 0.05 and w < 600.0:
-		var dir := signf(vx)
-		var wc := Art.a(Color.WHITE, 0.65 * k)
-		for i in 2:
-			Art.chevron(self, Vector2(x + dir * (w * 0.5 - 22.0 - i * 12.0), 0), Vector2(dir, 0), 11.0, wc, 3.5)
-
-
-func _draw_glow_back() -> void:
-	Art.draw_skin(glow_back, skin, "glow_back", t, Vector2(x_at(t), 0))
-
-
-func _draw_glow_front() -> void:
-	Art.draw_skin(glow_front, skin, "glow_front", t, Vector2(x_at(t), 0))
+func _animate(_dt: float) -> void:
+	vis_shift = Vector2(x_at(t), 0)
+	_apply_vis_transform()
 
 
 func _on_register(cw: CollisionWorld) -> void:

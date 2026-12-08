@@ -16,6 +16,9 @@ func _build() -> void:
 	gw = params.get("gw", 220.0)
 	th = params.get("th", 64.0)
 	height = th + 30.0
+	pivot = Vector2(gx, 0)
+	squish_axes = Vector2(0, 1)
+	breathe = 0.02
 	left = Rect2(-90.0, -th * 0.5, gx - gw * 0.5 + 90.0, th)
 	right = Rect2(gx + gw * 0.5, -th * 0.5, W + 90.0 - (gx + gw * 0.5), th)
 	skins.clear()
@@ -24,26 +27,16 @@ func _build() -> void:
 		var rr: Rect2 = r
 		if rr.size.x > 2.0:
 			skins.append(Art.build_solid(Art.rrect(rr, rad), style, rseed + skins.size()))
-
-
-func _draw() -> void:
+	var m := Art.buf()
 	for s in skins:
-		Art.draw_skin(self, s, "body", t)
-	_draw_extra()
+		Art.add_skin(m, s)
+	_build_extra(m)
+	set_mesh(m)
 
 
-func _draw_extra() -> void:
+## Subclasses add static decorations (telegraph chevrons etc.) to the wall mesh.
+func _build_extra(_m: RefCounted) -> void:
 	pass
-
-
-func _draw_glow_back() -> void:
-	for s in skins:
-		Art.draw_skin(glow_back, s, "glow_back", t)
-
-
-func _draw_glow_front() -> void:
-	for s in skins:
-		Art.draw_skin(glow_front, s, "glow_front", t)
 
 
 func _on_register(cw: CollisionWorld) -> void:

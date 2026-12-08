@@ -23,7 +23,22 @@ const KIND_SCRIPTS := {
 	"laser": preload("res://scripts/world/obstacles/laser.gd"),
 	"safe_bubble": preload("res://scripts/world/obstacles/safe_bubble.gd"),
 	"spike_row": preload("res://scripts/world/obstacles/spike_row.gd"),
+	"jelly_wall": preload("res://scripts/world/obstacles/jelly_wall.gd"),
+	"chomper": preload("res://scripts/world/obstacles/chomper.gd"),
+	"ring_gate": preload("res://scripts/world/obstacles/ring_gate.gd"),
+	"fan": preload("res://scripts/world/obstacles/fan.gd"),
+	"goo_puddle": preload("res://scripts/world/obstacles/goo_puddle.gd"),
+	"rain": preload("res://scripts/world/obstacles/rain.gd"),
+	"chaser": preload("res://scripts/world/obstacles/chaser.gd"),
 }
+## Pool size created at setup per kind (no instancing hitch when a kind first appears).
+const PREWARM := {"block": 6, "wall_gap": 3, "spike_row": 4, "blade": 3, "spinner": 2, "laser": 3, "chomper": 3,
+	"jelly_wall": 3, "rain": 2, "fan": 2, "goo_puddle": 2, "ring_gate": 2, "safe_bubble": 2, "bouncer": 2, "mover": 2,
+	"crusher": 2, "pulse_gap": 3, "magnet": 2, "squeeze_gate": 2, "tunnel": 1, "chaser": 1}
+const EVENT_DURATION := {"droplet_rain": 8.0, "rush": 8.0, "chaser": 14.0}
+const RAIN_RATE := 9.0           ## droplets per second during "droplet_rain"
+const BUILD_BUDGET_US := 900     ## per-frame time budget for building queued obstacles (art + shapes)
+const BUILD_FORCE_MARGIN := 650.0 ## queued obstacles closer than this above the view top are built immediately
 const AHEAD_SCREENS := 1.25     ## keep content spawned at least this many screens above the view top
 const DESPAWN_MARGIN := 140.0
 const REGISTER_GROW := 200.0
@@ -35,6 +50,8 @@ var theme_id := "candy"
 var modifier := "none"
 var rng := RandomNumberGenerator.new()
 var hp_missing := false          ## set by the game while HP < MAX_HP (hearts may spawn)
+var current_event := ""          ## "" | "droplet_rain" | "rush" | "gauntlet" | "chaser" (cleared when the world is done)
+var chaser: Node2D = null        ## the Goo Monster while the "chaser" event runs (retreat(), is_done(), top_y())
 
 # --- pattern build context (read by patterns.gd) ---
 var lvl := 0                     ## integer level used for the current band
@@ -63,6 +80,16 @@ var _cur_id := ""
 var _cur_hint := ""
 var _band_count := 0
 var _seed := 0
+var _event_left := 0.0
+var _rain_acc := 0.0
+var _gauntlet: Array = []        ## queued pattern ids (last: "reward_chest")
+var _chest_bottom := INF         ## local y of the gauntlet reward band bottom once spawned
+var _gold_left := 0              ## chaser: golden droplets still to place in upcoming gaps
+var _top_local := 0.0
+var _bottom_local := 0.0
+var _by_id: Dictionary = {}
+var _pending: Array = []         ## [node, params, difficulty, style] spawned but not yet set up (time-sliced)
+var _defer := false
 
 
 func _init() -> void:
@@ -71,6 +98,8 @@ func _init() -> void:
 	add_child(_layer)
 	_patterns = Patterns.new()
 	_lib = _patterns.library()
+	for p in _lib:
+		_by_id[p.id] = p
 
 
 func setup(p_seed: int, p_theme_id: String, p_modifier: String) -> void:
@@ -88,7 +117,181 @@ func setup(p_seed: int, p_theme_id: String, p_modifier: String) -> void:
 		move_child(droplets, -1)
 	droplets.setup(theme_id, p_seed)
 	reset()
+	_prewarm()
 	rng.seed = p_seed
+
+
+## Instance the obstacle pools up front so a kind's first appearance never instantiates nodes mid-run.
+func _prewarm() -> void:
+	for k in PREWARM:
+		if not _pool.has(k):
+			_pool[k] = []
+		var arr: Array = _pool[k]
+		while arr.size() < int(PREWARM[k]):
+			var o: Node2D = (KIND_SCRIPTS[k] as GDScript).new()
+			o.kind = k
+			arr.append(o)
+
+
+## Theme change mid-run (zones): only NEW spawns use the new look; droplets switch palette for new spawns.
+func set_theme(id: String) -> void:
+	theme_id = id
+	style = ThemeStyles.get_style(id)
+	if droplets != null and droplets.has_method("set_theme"):
+		droplets.set_theme(id)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Run events
+# ---------------------------------------------------------------------------------------------------------------
+
+## Start a world event. Returns its expected duration in seconds (the game may end it earlier with end_event()).
+## The world clears `current_event` by itself when it is done (gauntlet chest passed, chaser gone, time over).
+##   droplet_rain: droplets sprinkle from the top of the screen.   rush: only easy patterns + droplet rivers.
+##   gauntlet: a queued sequence of the hardest patterns allowed at this level, then a reward chest of rares.
+##   chaser: the Goo Monster rises from the screen bottom (see `chaser`); 3 golden droplets wait in the gaps ahead.
+func start_event(id: String) -> float:
+	if current_event != "":
+		end_event()
+	current_event = id
+	_event_left = float(EVENT_DURATION.get(id, 10.0))
+	match id:
+		"droplet_rain":
+			_rain_acc = 0.0
+		"gauntlet":
+			_gauntlet = _gauntlet_sequence()
+			_chest_bottom = INF
+			var dist := _top_local - _next_y
+			for pid in _gauntlet:
+				var p: Dictionary = _by_id.get(pid, {})
+				dist += float(p.get("height", 500.0)) + _speed_estimate() * Tuning.MIN_REACTION_TIME + 90.0
+			_event_left = dist / maxf(60.0, _speed_estimate()) + 3.0
+		"chaser":
+			_spawn_chaser()
+		"rush":
+			pass
+		_:
+			current_event = ""
+			return 0.0
+	return _event_left
+
+
+func end_event() -> void:
+	if chaser != null and is_instance_valid(chaser):
+		chaser.retreat()
+	_gauntlet.clear()
+	_gold_left = 0
+	current_event = ""
+
+
+func get_chaser() -> Node2D:
+	return chaser if chaser != null and is_instance_valid(chaser) else null
+
+
+## Burst of droplets around a local position (jelly walls popping, chests). kind "" = common.
+func burst_drops(local_pos: Vector2, n: int, kind: String = "", spread: float = 60.0) -> void:
+	for i in n:
+		var ang := TAU * float(i) / float(maxi(n, 1)) + rng.randf() * 0.4
+		var d := Vector2(cos(ang), sin(ang) * 0.7)
+		var k := kind if (kind != "" and i == 0) else "common"
+		var p := local_pos + Vector2(d.x * spread * 0.5, d.y * 18.0)
+		droplets.spawn(k, p, d * rng.randf_range(260.0, 520.0) + Vector2(0, -120.0))
+
+
+func _spawn_chaser() -> void:
+	var prev_id := _cur_id
+	var prev_hint := _cur_hint
+	_cur_id = "event_chaser"
+	_cur_hint = ""
+	var c: Node2D = add("chaser", _bottom_local, {"reach": 170.0, "surge": by_level(50.0, 70.0)})
+	_cur_id = prev_id
+	_cur_hint = prev_hint
+	_layer.move_child(c, -1)
+	chaser = c
+	# golden droplets: in the free gaps between upcoming bands, then in newly spawned gaps
+	_gold_left = 3
+	var gaps := _band_gaps()
+	for gy in gaps:
+		if _gold_left <= 0:
+			break
+		if gy < _bottom_local - 520.0 and gy > _top_local - 900.0:
+			_place_gold(gy)
+
+
+func _band_gaps() -> Array:
+	var out: Array = []
+	for i in range(1, _bands.size()):
+		var a: Dictionary = _bands[i - 1]
+		var b: Dictionary = _bands[i]
+		out.append((float(a.top) + float(b.bottom)) * 0.5)
+	out.sort()
+	out.reverse()          # nearest (largest y) first
+	return out
+
+
+func _place_gold(local_y: float) -> void:
+	_gold_left -= 1
+	droplets.spawn("rare", Vector2(rng.randf_range(170.0, 550.0), local_y))
+
+
+func _gauntlet_sequence() -> Array:
+	var hard: Array = []
+	var easy: Array = []
+	for p in _lib:
+		if p.get("event_only", false) or p.get("grace_only", false) or int(p.min_level) > lvl + 1 or p.get("breather", false):
+			continue
+		if p.hard:
+			hard.append(p)
+		elif int(p.min_level) >= mini(lvl, 3):
+			easy.append(p)
+	var seq: Array = []
+	var used := {}
+	for i in 4:
+		var src: Array = hard if (i % 2 == 0 and not hard.is_empty()) else easy
+		if src.is_empty():
+			src = easy if not easy.is_empty() else hard
+		var best: Dictionary = {}
+		var best_w := -1.0
+		for p in src:
+			if used.has(p.id) or _recent.has(p.id):
+				continue
+			# prefer set-pieces and the toughest patterns allowed
+			var w := float(p.min_level) + (4.0 if p.get("set_piece", false) else 0.0) + rng.randf() * 3.0
+			if w > best_w:
+				best_w = w
+				best = p
+		if best.is_empty():
+			break
+		used[best.id] = true
+		seq.append(best.id)
+	seq.append("reward_chest")
+	return seq
+
+
+func _update_event(dt: float) -> void:
+	if current_event == "":
+		return
+	match current_event:
+		"droplet_rain":
+			_event_left -= dt
+			_rain_acc += dt * RAIN_RATE
+			while _rain_acc >= 1.0:
+				_rain_acc -= 1.0
+				var y := _top_local - rng.randf_range(20.0, 180.0)
+				droplets.spawn("rare" if rng.randf() < 0.04 else "common", Vector2(rng.randf_range(50.0, 670.0), y), Vector2(rng.randf_range(-30.0, 30.0), 140.0))
+			if _event_left <= 0.0:
+				current_event = ""
+		"rush":
+			_event_left -= dt
+			if _event_left <= 0.0:
+				current_event = ""
+		"gauntlet":
+			if _chest_bottom < INF and _chest_bottom > (_top_local + _bottom_local) * 0.5:
+				current_event = ""
+		"chaser":
+			_event_left -= dt
+			if chaser == null or not is_instance_valid(chaser):
+				current_event = ""
 
 
 ## Advance: tick obstacles, spawn ahead of `view` (screen rect), despawn below.
@@ -101,14 +304,33 @@ func update_world(dt: float, scroll: float, scroll_speed: float, difficulty: flo
 	_scroll_speed = scroll_speed
 	var top_local := view.position.y - scroll
 	var bottom_local := view.end.y - scroll
+	_top_local = top_local
+	_bottom_local = bottom_local
+	# the first call prefills the whole look-ahead; afterwards at most ONE band per frame (no spawn hitch)
+	var max_bands := 1
 	if not _started:
 		_started = true
 		_next_y = top_local + view.size.y * 0.5
 		_spawn_band(true)
+		max_bands = 12
+	_defer = max_bands == 1
 	var guard := 0
-	while _next_y > top_local - view.size.y * AHEAD_SCREENS and guard < 12:
+	while _next_y > top_local - view.size.y * AHEAD_SCREENS and guard < max_bands:
 		_spawn_band(in_grace)
 		guard += 1
+	_defer = false
+	_build_pending(top_local, false)
+	_update_event(dt)
+	if chaser != null:
+		if not is_instance_valid(chaser):
+			chaser = null
+		else:
+			chaser.anchor(bottom_local)
+			if chaser.is_done():
+				var ci := _active.find(chaser)
+				if ci >= 0:
+					_recycle(ci)
+				chaser = null
 	# tick + recycle
 	var vis_top := top_local - 120.0
 	var vis_bot := bottom_local + 120.0
@@ -151,7 +373,7 @@ func register_collisions(cw: CollisionWorld, view: Rect2) -> void:
 ## Called by the DropletField each frame with the live blobs: lets pads/bubbles react (squash, brighter shield).
 func observe_blobs(blobs: Array) -> void:
 	for o in _active:
-		if o.on_screen and (o.kind == "bouncer" or o.kind == "safe_bubble"):
+		if o.on_screen:
 			o.observe_blobs(blobs)
 
 
@@ -167,6 +389,12 @@ func get_bands() -> Array:
 func reset() -> void:
 	for i in range(_active.size() - 1, -1, -1):
 		_recycle(i)
+	for e in _pending:
+		var po: Node2D = e[0]
+		if not _pool.has(po.kind):
+			_pool[po.kind] = []
+		(_pool[po.kind] as Array).append(po)
+	_pending.clear()
 	_bands.clear()
 	_recent.clear()
 	_seen.clear()
@@ -178,6 +406,11 @@ func reset() -> void:
 	_since_multi = 0.0
 	_band_count = 0
 	hp_missing = false
+	current_event = ""
+	chaser = null
+	_gauntlet.clear()
+	_gold_left = 0
+	_chest_bottom = INF
 	if droplets != null:
 		droplets.clear()
 
@@ -187,18 +420,44 @@ func reset() -> void:
 # ---------------------------------------------------------------------------------------------------------------
 
 ## Spawn an obstacle of `kind` centred at local y with params. Returns the node.
+## While streaming (after the initial prefill) the build (art + shapes) is queued and time-sliced over the next
+## frames; the returned node is then not set up yet (patterns never touch it).
 func add(kind: String, y: float, params: Dictionary) -> Node2D:
 	var o: Node2D = _take(kind)
 	o.position = Vector2(0, y)
 	o.prepare(kind, rng.randi(), _cur_id, _cur_hint)
+	o.host = self
 	if modifier == "bouncy":
 		o.solid_bounce = 0.85
 	if modifier == "magnet_storm":
 		o.strength_mult = 1.45
+	if _defer:
+		_pending.append([o, params, _difficulty, style, _time])
+		return o
 	o.setup(params, style, _difficulty)
 	_layer.add_child(o)
 	_active.append(o)
 	return o
+
+
+## Set up queued obstacles within the frame budget (always at least one; everything near the view at once).
+func _build_pending(top_local: float, all: bool) -> void:
+	if _pending.is_empty():
+		return
+	var u0 := Time.get_ticks_usec()
+	var done := 0
+	while not _pending.is_empty():
+		var e: Array = _pending[0]
+		var o: Node2D = e[0]
+		var urgent: bool = o.position.y > top_local - BUILD_FORCE_MARGIN
+		if not all and not urgent and done > 0 and Time.get_ticks_usec() - u0 > BUILD_BUDGET_US:
+			break
+		_pending.remove_at(0)
+		o.setup(e[1], e[3], e[2])
+		o.t = _time - float(e[4])      # keep phase relations inside a band (rhythm patterns)
+		_layer.add_child(o)
+		_active.append(o)
+		done += 1
 
 
 ## Queue a droplet at a local position. risky = on a riskier line (may become rare).
@@ -317,6 +576,11 @@ func _notification(what: int) -> void:
 		_pool.clear()
 
 
+## Expected scroll speed (px/s) for spacing / rhythm sync (patterns.gd).
+func speed_estimate() -> float:
+	return _speed_estimate()
+
+
 func _speed_estimate() -> float:
 	var formula := minf(Tuning.SCROLL_MAX, Tuning.SCROLL_BASE + Tuning.SCROLL_PER_LEVEL * _difficulty)
 	return maxf(_scroll_speed, formula)
@@ -325,7 +589,15 @@ func _speed_estimate() -> float:
 func _spawn_band(in_grace: bool) -> void:
 	lvl = int(floor(_difficulty))
 	lf = clampf(_difficulty / float(Tuning.MAX_LEVEL), 0.0, 1.0)
-	var p := _choose(in_grace)
+	var p: Dictionary = {}
+	if current_event == "gauntlet" and not _gauntlet.is_empty():
+		var nxt: Dictionary = _by_id.get(_gauntlet[0], {})
+		# never two hard bands in a row: let one normal band through first if needed
+		if not (_last_hard and bool(nxt.get("hard", false))):
+			p = nxt
+			_gauntlet.pop_front()
+	if p.is_empty():
+		p = _choose(in_grace)
 	mirror = rng.randf() < 0.5
 	_cur_id = p.id
 	_cur_hint = p.hint
@@ -342,11 +614,22 @@ func _spawn_band(in_grace: bool) -> void:
 		_recent.remove_at(0)
 	_last_hard = p.hard
 	_band_count += 1
+	if p.id == "reward_chest":
+		_chest_bottom = bottom
 	var gap := maxf(130.0, _speed_estimate() * Tuning.MIN_REACTION_TIME + 30.0)
 	if p.hard:
 		gap += 60.0
 	gap += float(p.get("gap_extra", 0.0))
 	_next_y = bottom - h - gap
+	# event extras in the free gap above the band
+	var gy := bottom - h - gap * 0.5
+	if current_event == "rush":
+		var x0 := rng.randf_range(200.0, 520.0)
+		for k in 5:
+			var f := float(k) / 4.0
+			droplets.spawn("common", Vector2(x0 + sin(f * PI * 1.5 + x0) * 110.0, bottom - h - 25.0 - f * (gap - 50.0)))
+	elif current_event == "chaser" and _gold_left > 0:
+		_place_gold(gy)
 
 
 func _choose(in_grace: bool) -> Dictionary:
@@ -358,13 +641,17 @@ func _choose(in_grace: bool) -> Dictionary:
 		weights.clear()
 		total = 0.0
 		for p in _lib:
+			if p.get("event_only", false):
+				continue
 			if in_grace and not p.grace:
+				continue
+			if current_event == "rush" and (p.hard or p.get("set_piece", false)):
 				continue
 			if not in_grace and p.get("grace_only", false):
 				continue
 			if lvl < int(p.min_level) or lvl > int(p.max_level):
 				continue
-			if relax < 2 and _recent.has(p.id):
+			if relax < 2 and (_recent.has(p.id) or _gauntlet.has(p.id)):
 				continue
 			if relax < 1 and _last_hard and p.hard:
 				continue
@@ -407,6 +694,9 @@ func _weight_of(p: Dictionary) -> float:
 				w *= 3.0
 	if not _seen.has(p.id) and int(p.min_level) > 0:
 		w *= 1.8
+	# breathers come after hard stretches
+	if p.get("breather", false):
+		w *= 2.5 if _last_hard else 0.6
 	return w
 
 

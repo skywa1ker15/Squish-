@@ -2,6 +2,7 @@ extends "res://scripts/world/obstacles/obstacle_base.gd"
 ## Two toothed jaws that slam toward each other from the sides, then retract.
 ## params: cx, gap_closed (distance between tooth tips when shut), gap_open, th (jaw height), period, phase (0..1).
 ## Cycle: open -> WARN (flash + guide lines, 0.6 s) -> slam (0.22 s) -> hold (0.35 s) -> retract (0.45 s).
+## Art: each jaw is one cached mesh on a part slid by its transform; telegraphs are painted into fxp.
 
 const WARN := 0.6
 const CLOSE := 0.22
@@ -16,8 +17,8 @@ var gap_open := 520.0
 var th := 110.0
 var period := 2.8
 var phase := 0.0
-var skin_l: Dictionary = {}
-var skin_r: Dictionary = {}
+var jaw_l: Node2D
+var jaw_r: Node2D
 
 
 func _build() -> void:
@@ -30,9 +31,43 @@ func _build() -> void:
 	period = maxf(params.get("period", 2.8), WARN + CLOSE + HOLD + OPEN + 0.3)
 	phase = params.get("phase", 0.0)
 	height = th + 60.0
+	pivot = Vector2(cx, 0)
+	squish_axes = Vector2(0, 0.5)
+	breathe = 0.0
+	lean_amt = 0.0
+	if jaw_l == null:
+		jaw_l = make_part()
+		jaw_r = make_part()
 	var rad := minf(18.0, th * 0.25)
-	skin_l = Art.build_solid(Art.rrect(Rect2(-PIECE, -th * 0.5, PIECE, th), rad), style, rseed)
-	skin_r = Art.build_solid(Art.rrect(Rect2(0, -th * 0.5, PIECE, th), rad), style, rseed + 1)
+	var skin_l := Art.build_solid(Art.rrect(Rect2(-PIECE, -th * 0.5, PIECE, th), rad), style, rseed)
+	var skin_r := Art.build_solid(Art.rrect(Rect2(0, -th * 0.5, PIECE, th), rad), style, rseed + 1)
+	(jaw_l as Part).mesh = _jaw_mesh(skin_l, -1.0)
+	(jaw_r as Part).mesh = _jaw_mesh(skin_r, 1.0)
+	jaw_l.queue_redraw()
+	jaw_r.queue_redraw()
+	set_mesh(null)
+	_animate(0.0)
+
+
+## side -1: left jaw (face at x=0, body extends left); +1: right jaw.
+func _jaw_mesh(skin: Dictionary, side: float) -> RefCounted:
+	var m := Art.buf()
+	var face_n := Vector2(-side, 0)
+	if Tuning.quality >= 1:
+		var gc := Art.hglow(style)
+		m.set_fx(4.0, 0.0, Art.gflags(style))
+		m.glow_seg(Vector2(-side * SH * 0.5, -th * 0.5 + 10), Vector2(-side * SH * 0.5, th * 0.5 - 10), SH * 2.2, Art.a(gc, 0.5), Art.a(gc, 0.0))
+		m.reset_fx()
+	if side < 0.0:
+		Art.spikes(m, Vector2(0, -th * 0.5 + 8), Vector2(0, th * 0.5 - 8), face_n, SH, style)
+	else:
+		Art.spikes(m, Vector2(0, th * 0.5 - 8), Vector2(0, -th * 0.5 + 8), face_n, SH, style)
+	Art.add_skin(m, skin)
+	var hz := Art.hazard(style)
+	for i in 2:
+		var c := Vector2(side * (30.0 + i * 20.0), 0)
+		m.chevron(c, face_n, th * 0.32, Art.a(hz, 0.75), 6.0)
+	return m
 
 
 ## Returns [gap, state] where state: 0 open, 1 warn, 2 closing, 3 closed, 4 opening.
@@ -61,56 +96,41 @@ func faces(time: float) -> Vector2:
 	return Vector2(cx - gap * 0.5 - SH, cx + gap * 0.5 + SH)
 
 
-func _draw() -> void:
+func _animate(_dt: float) -> void:
+	var st := state_at(t)
+	var f := faces(t)
+	var shake := 0.0
+	if int(st[1]) == 1:
+		shake = sin(t * 70.0) * 1.6 * float(st[2])
+	jaw_l.position = Vector2(f.x + shake, 0)
+	jaw_r.position = Vector2(f.y - shake, 0)
+	var s: int = st[1]
+	dyn = s == 1 or s == 2
+
+
+func _paint_dyn(m: RefCounted) -> void:
 	var st := state_at(t)
 	var state: int = st[1]
 	var f := faces(t)
-	var shake := 0.0
-	if state == 1:
-		shake = sin(t * 70.0) * 1.6 * float(st[2])
-	var xl := f.x + shake
-	var xr := f.y - shake
-	# guide lines where the teeth will meet
-	if state == 1 or state == 2:
-		var k := 0.75 + 0.25 * sin(t * 24.0)
-		for x in [cx - gap_closed * 0.5, cx + gap_closed * 0.5]:
-			Art.warn_dash(self, Vector2(x, -th * 0.5 - 8), Vector2(x, th * 0.5 + 8), style, t, k, 3.5)
-	# teeth
-	Art.spikes(self, Vector2(xl, -th * 0.5 + 8), Vector2(xl, th * 0.5 - 8), Vector2.RIGHT, SH, style, t)
-	Art.spikes(self, Vector2(xr, th * 0.5 - 8), Vector2(xr, -th * 0.5 + 8), Vector2.LEFT, SH, style, t)
-	Art.draw_skin(self, skin_l, "body", t, Vector2(xl, 0))
-	Art.draw_skin(self, skin_r, "body", t, Vector2(xr, 0))
-	# hazard chevrons painted on the jaws (point toward the centre)
-	var hz := Art.hazard(style)
-	for side: float in [-1.0, 1.0]:
-		var face_x := xl if side < 0.0 else xr
-		for i in 2:
-			var c := Vector2(face_x + side * (30.0 + i * 20.0), 0)
-			Art.chevron(self, c, Vector2(-side, 0), th * 0.32, Art.a(hz, 0.75), 6.0)
+	var k := 0.75 + 0.25 * sin(t * 24.0)
+	for x in [cx - gap_closed * 0.5, cx + gap_closed * 0.5]:
+		Art.warn_dash(m, Vector2(x, -th * 0.5 - 8), Vector2(x, th * 0.5 + 8), style, t, k, 3.5)
 	if state == 1:
 		var k2 := 0.5 + 0.5 * sin(t * 30.0)
-		var wc2 := Art.a(Art.warning(style), 0.55 * k2)
-		var rad := minf(18.0, th * 0.25)
-		draw_colored_polygon(Art.rrect(Rect2(xl - PIECE, -th * 0.5, PIECE, th), rad), wc2)
-		draw_colored_polygon(Art.rrect(Rect2(xr, -th * 0.5, PIECE, th), rad), wc2)
-		Art.warn_icon(self, Vector2(cx, -th * 0.5 - 34.0), 20.0, style, 0.6 + 0.4 * k2)
+		var wc2 := Art.a(Art.warning(style), 0.5 * k2)
+		m.rect(Rect2(-90.0, -th * 0.5, f.x + 90.0, th), wc2)
+		m.rect(Rect2(f.y, -th * 0.5, W + 90.0 - f.y, th), wc2)
+		Art.warn_icon(m, Vector2(cx, -th * 0.5 - 34.0), 20.0, style, 0.6 + 0.4 * k2)
 
 
-func _draw_glow_back() -> void:
+func _debris_points() -> PackedVector2Array:
 	var f := faces(t)
-	var st := state_at(t)
-	var boost := 1.0 if int(st[1]) in [1, 2, 3] else 0.55
-	var gc := Art.hglow(style)
-	for x in [f.x + SH * 0.5, f.y - SH * 0.5]:
-		Art.glow_segment(glow_back, Vector2(x, -th * 0.5 + 10), Vector2(x, th * 0.5 - 10), SH * 2.2, Art.a(gc, 0.5 * boost), Art.a(gc, 0.0))
-	Art.draw_skin(glow_back, skin_l, "glow_back", t, Vector2(f.x, 0))
-	Art.draw_skin(glow_back, skin_r, "glow_back", t, Vector2(f.y, 0))
-
-
-func _draw_glow_front() -> void:
-	var f := faces(t)
-	Art.draw_skin(glow_front, skin_l, "glow_front", t, Vector2(f.x, 0))
-	Art.draw_skin(glow_front, skin_r, "glow_front", t, Vector2(f.y, 0))
+	var pts := PackedVector2Array()
+	for i in 4:
+		var y := lerpf(-th * 0.4, th * 0.4, float(i) / 3.0)
+		pts.append(Vector2(f.x + SH * 0.5, y))
+		pts.append(Vector2(f.y - SH * 0.5, y))
+	return pts
 
 
 func _on_register(cw: CollisionWorld) -> void:

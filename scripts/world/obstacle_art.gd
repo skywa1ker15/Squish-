@@ -1,15 +1,75 @@
 extends RefCounted
-## Shared procedural drawing for obstacles (owner: world agent).
-## Static solids are pre-built once into "skins" (lists of coloured polygons / lines, clipped with Geometry2D)
-## and replayed every frame with draw_items(); animated hazards are drawn immediately with the helpers below.
+## Shared procedural art for obstacles (owner: world agent).
+## Everything is accumulated into MeshKit triangle buffers (one draw call per buffer, see mesh_kit.gd) and drawn
+## with the shared world shader material (alpha pulses, travelling glints and additive glows are evaluated on the
+## GPU from per-vertex UV tags, so static art never needs a CPU redraw). Static solids are pre-built once into
+## cached "skins"; animated hazards are built into cached meshes that are moved/rotated by node transforms.
 ## Every theme flavour is keyed by style.obstacle_style:
 ##   candy, bubble, neon, ocean, galaxy, jungle, crystal, sunset, aurora, lava.
 
+const MK := preload("res://scripts/world/mesh_kit.gd")
 const DARK_STYLES := ["neon", "galaxy", "lava", "aurora"]
 const LIGHT_DIR := Vector2(-0.45, -0.89)
+const SHADER_CODE := """
+shader_type canvas_item;
+render_mode blend_premul_alpha;
+varying vec2 lp;
+void vertex() {
+	lp = VERTEX;
+}
+void fragment() {
+	vec4 col = COLOR;
+	float fl = floor(UV.y * 0.125 + 0.0001);
+	float ph = UV.y - fl * 8.0;
+	if (UV.x > 0.0) {
+		col.a *= 0.55 + 0.45 * sin(TIME * UV.x + ph);
+	}
+	if (mod(fl, 4.0) >= 1.5) {
+		float u = fract((lp.x + lp.y * 0.6) * 0.0011 - TIME * 0.13 + ph * 0.159);
+		col.a *= smoothstep(0.0, 0.03, u) * (1.0 - smoothstep(0.03, 0.075, u));
+	}
+	col.rgb *= col.a;
+	if (mod(fl, 2.0) >= 0.5) {
+		col.a = 0.0;
+	}
+	COLOR = col;
+}
+"""
 
-static var _mat_add: CanvasItemMaterial = null
+static var _mat: ShaderMaterial = null
 static var _skin_cache: Dictionary = {}
+static var _mesh_cache: Dictionary = {}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Material / buffers
+# ---------------------------------------------------------------------------------------------------------------
+
+## The one material every world art canvas item uses (premultiplied alpha: normal + additive in one batch).
+static func world_material() -> ShaderMaterial:
+	if _mat == null:
+		var sh := Shader.new()
+		sh.code = SHADER_CODE
+		_mat = ShaderMaterial.new()
+		_mat.shader = sh
+	return _mat
+
+
+static func buf() -> RefCounted:
+	return MK.new()
+
+
+## Cached mesh by key (built once by `builder.call(m)`); cleared when it grows too large.
+static func cached(key: Variant, builder: Callable) -> RefCounted:
+	var h: int = hash(key)
+	if _mesh_cache.has(h):
+		return _mesh_cache[h]
+	if _mesh_cache.size() > 300:
+		_mesh_cache.clear()
+	var m := MK.new()
+	builder.call(m)
+	_mesh_cache[h] = m
+	return m
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -72,13 +132,9 @@ static func is_dark(style: Dictionary) -> bool:
 	return (bt.get_luminance() + bb.get_luminance()) * 0.5 < 0.3
 
 
-static func glow_material(dark: bool) -> Material:
-	if not dark:
-		return null
-	if _mat_add == null:
-		_mat_add = CanvasItemMaterial.new()
-		_mat_add.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
-	return _mat_add
+## Glow flags for a style: additive on dark themes.
+static func gflags(style: Dictionary) -> int:
+	return MK.FX_ADD if is_dark(style) else 0
 
 
 static func a(c: Color, alpha: float) -> Color:
@@ -263,224 +319,105 @@ static func lgrad(pts: PackedVector2Array, c_lit: Color, c_shade: Color) -> Pack
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Low-level immediate drawing
-# ---------------------------------------------------------------------------------------------------------------
-
-static func outline(ci: CanvasItem, pts: PackedVector2Array, c: Color, w: float = 2.0) -> void:
-	if pts.size() >= 2:
-		ci.draw_polyline(closed(pts), c, w, true)
-
-
-## Radial gradient disc (smooth glow) as a triangle fan.
-static func fan(ci: CanvasItem, c: Vector2, r: float, c_in: Color, c_out: Color, n: int = 24) -> void:
-	var pts := PackedVector2Array()
-	var cols := PackedColorArray()
-	var idx := PackedInt32Array()
-	pts.append(c)
-	cols.append(c_in)
-	for i in n:
-		var ang := TAU * float(i) / float(n)
-		pts.append(c + Vector2(cos(ang), sin(ang)) * r)
-		cols.append(c_out)
-	for i in n:
-		idx.append(0)
-		idx.append(1 + i)
-		idx.append(1 + (i + 1) % n)
-	RenderingServer.canvas_item_add_triangle_array(ci.get_canvas_item(), idx, pts, cols)
-
-
-## Gradient annulus r0..r1 (c0 at r0, c1 at r1).
-static func ring(ci: CanvasItem, c: Vector2, r0: float, r1: float, c0: Color, c1: Color, n: int = 32) -> void:
-	var pts := PackedVector2Array()
-	var cols := PackedColorArray()
-	var idx := PackedInt32Array()
-	for i in n:
-		var ang := TAU * float(i) / float(n)
-		var d := Vector2(cos(ang), sin(ang))
-		pts.append(c + d * r0)
-		cols.append(c0)
-		pts.append(c + d * r1)
-		cols.append(c1)
-	for i in n:
-		var j := (i + 1) % n
-		idx.append(i * 2)
-		idx.append(i * 2 + 1)
-		idx.append(j * 2)
-		idx.append(j * 2)
-		idx.append(i * 2 + 1)
-		idx.append(j * 2 + 1)
-	RenderingServer.canvas_item_add_triangle_array(ci.get_canvas_item(), idx, pts, cols)
-
-
-## Soft glow along a segment (a capsule-shaped falloff) built from a strip.
-static func glow_segment(ci: CanvasItem, pa: Vector2, pb: Vector2, r: float, c_in: Color, c_out: Color) -> void:
-	var d := pb - pa
-	if d.length_squared() < 0.01:
-		fan(ci, pa, r, c_in, c_out, 18)
-		return
-	var nrm := d.normalized().orthogonal() * r
-	var pts := PackedVector2Array([pa + nrm, pa, pa - nrm, pb + nrm, pb, pb - nrm])
-	var cols := PackedColorArray([c_out, c_in, c_out, c_out, c_in, c_out])
-	var idx := PackedInt32Array([0, 1, 3, 1, 4, 3, 1, 2, 4, 2, 5, 4])
-	RenderingServer.canvas_item_add_triangle_array(ci.get_canvas_item(), idx, pts, cols)
-	# rounded ends
-	_half_fan(ci, pa, -d.normalized(), r, c_in, c_out)
-	_half_fan(ci, pb, d.normalized(), r, c_in, c_out)
-
-
-static func _half_fan(ci: CanvasItem, c: Vector2, dir: Vector2, r: float, c_in: Color, c_out: Color) -> void:
-	var pts := PackedVector2Array([c])
-	var cols := PackedColorArray([c_in])
-	var idx := PackedInt32Array()
-	var base := dir.angle() - PI * 0.5
-	var n := 8
-	for i in n + 1:
-		var ang := base + PI * float(i) / float(n)
-		pts.append(c + Vector2(cos(ang), sin(ang)) * r)
-		cols.append(c_out)
-	for i in n:
-		idx.append(0)
-		idx.append(1 + i)
-		idx.append(2 + i)
-	RenderingServer.canvas_item_add_triangle_array(ci.get_canvas_item(), idx, pts, cols)
-
-
-static func dashed(ci: CanvasItem, pa: Vector2, pb: Vector2, c: Color, w: float = 4.0, dash: float = 16.0, gap: float = 12.0, phase: float = 0.0) -> void:
-	var d := pb - pa
-	var L := d.length()
-	if L < 1.0:
-		return
-	var u := d / L
-	var period := dash + gap
-	var s := -fposmod(phase, period)
-	while s < L:
-		var s0 := maxf(0.0, s)
-		var s1 := minf(L, s + dash)
-		if s1 > s0:
-			ci.draw_line(pa + u * s0, pa + u * s1, c, w, true)
-		s += period
-
-
-static func dotted(ci: CanvasItem, pa: Vector2, pb: Vector2, c: Color, r: float = 3.5, spacing: float = 18.0, phase: float = 0.0) -> void:
-	var d := pb - pa
-	var L := d.length()
-	if L < 1.0:
-		return
-	var u := d / L
-	var s := fposmod(phase, spacing)
-	while s < L:
-		ci.draw_circle(pa + u * s, r, c)
-		s += spacing
-
-
-## 4-point twinkle star.
-static func sparkle(ci: CanvasItem, c: Vector2, s: float, col_: Color, rot: float = 0.0) -> void:
-	if s <= 0.2:
-		return
-	var pts := PackedVector2Array()
-	for i in 8:
-		var ang := rot + TAU * float(i) / 8.0
-		var r := s if i % 2 == 0 else s * 0.22
-		pts.append(c + Vector2(cos(ang), sin(ang)) * r)
-	ci.draw_colored_polygon(pts, col_)
-
-
-## Warning triangle with "!" — used by telegraphs.
-static func warn_icon(ci: CanvasItem, c: Vector2, s: float, style: Dictionary, alpha: float) -> void:
-	if alpha <= 0.01:
-		return
-	var w := warning(style)
-	var tri := PackedVector2Array([c + Vector2(0, -s), c + Vector2(s * 1.05, s * 0.75), c + Vector2(-s * 1.05, s * 0.75)])
-	ci.draw_colored_polygon(shifted(tri, Vector2(0, 3)), Color(0, 0, 0, 0.22 * alpha))
-	ci.draw_colored_polygon(tri, a(w, alpha))
-	outline(ci, tri, a(w.darkened(0.45), alpha), 2.5)
-	var ink := Color(0.18, 0.08, 0.1, alpha)
-	ci.draw_line(c + Vector2(0, -s * 0.45), c + Vector2(0, s * 0.18), ink, s * 0.2, true)
-	ci.draw_circle(c + Vector2(0, s * 0.45), s * 0.11, ink)
-
-
-static func chevron(ci: CanvasItem, c: Vector2, dir: Vector2, s: float, col_: Color, w: float = 5.0) -> void:
-	var n := dir.normalized()
-	var p := n.orthogonal()
-	var pts := PackedVector2Array([c - n * s * 0.5 + p * s * 0.7, c + n * s * 0.5, c - n * s * 0.5 - p * s * 0.7])
-	ci.draw_polyline(pts, col_, w, true)
-
-
-# ---------------------------------------------------------------------------------------------------------------
 # Skins (pre-built static art)
 # ---------------------------------------------------------------------------------------------------------------
-## Skin = {"body": Array[item], "glow_back": Array[item], "glow_front": Array[item]}
-## item = {"t": "poly"|"gpoly"|"line"|"cline"|"fan"|"circle", ...}; optional "pulse": speed, "ph": phase.
 
-static func _poly(arr: Array, pts: PackedVector2Array, c: Color, extra: Dictionary = {}) -> void:
+static func _apply_extra(m: RefCounted, extra: Dictionary) -> bool:
+	if extra.has("pulse"):
+		m.set_fx(float(extra.pulse), float(extra.get("ph", 0.0)), int(extra.get("flags", 0)))
+		return true
+	if extra.has("flags"):
+		m.set_fx(0.0, 0.0, int(extra.flags))
+		return true
+	return false
+
+
+static func _poly(m: RefCounted, pts: PackedVector2Array, c: Color, extra: Dictionary = {}) -> void:
 	if pts.size() < 3:
 		return
-	var it := {"t": "poly", "p": pts, "c": c}
-	it.merge(extra)
-	arr.append(it)
+	var fxd := _apply_extra(m, extra)
+	m.poly(pts, c)
+	if fxd:
+		m.reset_fx()
 
 
-static func _gpoly(arr: Array, pts: PackedVector2Array, cols: PackedColorArray) -> void:
+static func _gpoly(m: RefCounted, pts: PackedVector2Array, cols: PackedColorArray) -> void:
 	if pts.size() < 3:
 		return
-	arr.append({"t": "gpoly", "p": pts, "c": cols})
+	m.gpoly(pts, cols)
 
 
-static func _line(arr: Array, pts: PackedVector2Array, c: Color, w: float, extra: Dictionary = {}) -> void:
+static func _line(m: RefCounted, pts: PackedVector2Array, c: Color, w: float, extra: Dictionary = {}) -> void:
 	if pts.size() < 2:
 		return
-	var it := {"t": "line", "p": pts, "c": c, "w": w}
-	it.merge(extra)
-	arr.append(it)
+	var fxd := _apply_extra(m, extra)
+	var n := pts.size()
+	if n >= 4 and pts[0].distance_squared_to(pts[n - 1]) < 0.01:
+		m.line(pts, c, w, true)
+	else:
+		m.line(pts, c, w, false)
+	if fxd:
+		m.reset_fx()
 
 
-static func _cline(arr: Array, pts: PackedVector2Array, cols: PackedColorArray, w: float) -> void:
+static func _cline(m: RefCounted, pts: PackedVector2Array, cols: PackedColorArray, w: float) -> void:
 	if pts.size() < 2:
 		return
-	arr.append({"t": "cline", "p": pts, "c": cols, "w": w})
+	m.cline(pts, cols, w, false)
 
 
-static func _fan(arr: Array, c: Vector2, r: float, c_in: Color, c_out: Color, extra: Dictionary = {}) -> void:
-	var it := {"t": "fan", "p": c, "r": r, "c": c_in, "c2": c_out}
-	it.merge(extra)
-	arr.append(it)
+static func _fan(m: RefCounted, c: Vector2, r: float, c_in: Color, c_out: Color, extra: Dictionary = {}) -> void:
+	var fxd := _apply_extra(m, extra)
+	m.fan(c, r, c_in, c_out, 20)
+	if fxd:
+		m.reset_fx()
 
 
-static func draw_items(ci: CanvasItem, items: Array, t: float, alpha: float = 1.0) -> void:
-	for it in items:
-		var k := alpha
-		if it.has("pulse"):
-			k *= 0.55 + 0.45 * sin(t * float(it.pulse) + float(it.get("ph", 0.0)))
-		match String(it.t):
-			"poly":
-				ci.draw_colored_polygon(it.p, a(it.c, k))
-			"gpoly":
-				if k < 0.999:
-					var cols: PackedColorArray = (it.c as PackedColorArray).duplicate()
-					for i in cols.size():
-						cols[i].a *= k
-					ci.draw_polygon(it.p, cols)
-				else:
-					ci.draw_polygon(it.p, it.c)
-			"line":
-				ci.draw_polyline(it.p, a(it.c, k), it.w, true)
-			"cline":
-				ci.draw_polyline_colors(it.p, it.c, it.w, true)
-			"fan":
-				fan(ci, it.p, it.r, a(it.c, k), a(it.c2, k))
+## Skin = {"body": MeshKit, "glow_back": MeshKit, "glow_front": MeshKit} (+ merged meshes cached per quality).
+static func empty_skin(dark: bool = false) -> Dictionary:
+	var gb := MK.new()
+	var gf := MK.new()
+	if dark:
+		gb.set_base_flags(MK.FX_ADD)
+		gf.set_base_flags(MK.FX_ADD)
+	return {"body": MK.new(), "glow_back": gb, "glow_front": gf}
 
 
-static func empty_skin() -> Dictionary:
-	return {"body": [], "glow_back": [], "glow_front": []}
+## One merged mesh (glow_back + body + glow_front) for the current quality tier; cached inside the skin.
+static func solid_mesh(skin: Dictionary) -> RefCounted:
+	var q := Tuning.quality
+	var key := "_m%d" % q
+	if skin.has(key):
+		return skin[key]
+	var m := MK.new()
+	if q >= 1:
+		m.append(skin.glow_back)
+	m.append(skin.body)
+	if q >= 1:
+		m.append(skin.glow_front)
+	skin[key] = m
+	return m
 
 
-static func draw_skin(ci: CanvasItem, skin: Dictionary, layer: String, t: float, off: Vector2 = Vector2.ZERO, rot: float = 0.0, alpha: float = 1.0) -> void:
+## Append a skin (all layers for the current quality) into `m`, translated by `off`.
+static func add_skin(m: RefCounted, skin: Dictionary, off: Vector2 = Vector2.ZERO, rot: float = 0.0) -> void:
 	if skin.is_empty():
+		return
+	var src: RefCounted = solid_mesh(skin)
+	if off == Vector2.ZERO and rot == 0.0:
+		m.append(src)
+	else:
+		m.append(src, Transform2D(rot, off))
+
+
+## Compatibility: submit one skin layer directly to a canvas item.
+static func draw_skin(ci: CanvasItem, skin: Dictionary, layer: String, _t: float = 0.0, off: Vector2 = Vector2.ZERO, rot: float = 0.0, _alpha: float = 1.0) -> void:
+	if skin.is_empty() or not skin.has(layer):
 		return
 	var transformed := off != Vector2.ZERO or rot != 0.0
 	if transformed:
 		ci.draw_set_transform(off, rot, Vector2.ONE)
-	draw_items(ci, skin[layer], t, alpha)
+	(skin[layer] as RefCounted).draw(ci)
 	if transformed:
 		ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
@@ -499,7 +436,7 @@ static func build_solid(pts: PackedVector2Array, style: Dictionary, seed_v: int,
 
 
 static func _build_solid(pts: PackedVector2Array, style: Dictionary, seed_v: int, opts: Dictionary) -> Dictionary:
-	var sk := empty_skin()
+	var sk := empty_skin(is_dark(style))
 	if pts.size() < 3:
 		return sk
 	var rng := RandomNumberGenerator.new()
@@ -511,7 +448,7 @@ static func _build_solid(pts: PackedVector2Array, style: Dictionary, seed_v: int
 	var c := solid(style)
 	var cl := solid_light(style)
 	var cd := solid_dark(style)
-	var body: Array = sk.body
+	var body: RefCounted = sk.body
 	var s := sid(style)
 	var shadow_a := 0.2 if not is_dark(style) else 0.35
 	_poly(body, shifted(pts, Vector2(0, bevel * 0.9 + 2.0)), Color(cd.darkened(0.55), shadow_a))
@@ -645,6 +582,10 @@ static func _build_solid(pts: PackedVector2Array, style: Dictionary, seed_v: int
 				_gloss(body, face, b, 0.6)
 				_specks(body, rng, face, b, 1, Color(1, 1, 1, 0.8), 2.0, 3.0)
 			_line(body, closed(pts), cd.darkened(0.3), 2.5)
+	# glint running along the lit (top) edges
+	if deco:
+		for seg in _top_edges(pts):
+			_line(body, seg, Color(1, 1, 1, 0.9), 3.0, {"flags": MK.FX_GLINT})
 	return sk
 
 
@@ -664,7 +605,7 @@ static func _face(pts: PackedVector2Array, bevel: float) -> PackedVector2Array:
 	return best
 
 
-static func _gloss(body: Array, face: PackedVector2Array, b: Rect2, strength: float) -> void:
+static func _gloss(body: RefCounted, face: PackedVector2Array, b: Rect2, strength: float) -> void:
 	var fb := bounds_of(face)
 	var gh := clampf(fb.size.y * 0.22, 4.0, 14.0)
 	var gw := clampf(fb.size.x * 0.55, 10.0, 220.0)
@@ -672,13 +613,17 @@ static func _gloss(body: Array, face: PackedVector2Array, b: Rect2, strength: fl
 	var g := rrect(gr, gh * 0.5, 4)
 	for p in clip(g, offset(face, -2.0)):
 		_gpoly(body, p, vgrad(p, Color(1, 1, 1, strength), Color(1, 1, 1, strength * 0.15)))
+		# travelling glint over the gloss (visible only while the shader's sweep passes)
+		body.set_fx(0.0, 0.0, MK.FX_GLINT)
+		body.poly(p, Color(1, 1, 1, minf(1.0, strength + 0.35)))
+		body.reset_fx()
 	# small round glint
 	var dot_c := gr.position + Vector2(gw + gh * 0.9, gh * 0.5)
 	if Geometry2D.is_point_in_polygon(dot_c, face) and fb.size.y > 26.0:
 		_poly(body, circle_pts(dot_c, gh * 0.32, 10), Color(1, 1, 1, strength * 0.9))
 
 
-static func _stripes(body: Array, face: PackedVector2Array, b: Rect2, c: Color) -> void:
+static func _stripes(body: RefCounted, face: PackedVector2Array, b: Rect2, c: Color) -> void:
 	var step := 46.0
 	var sw := 16.0
 	var x := b.position.x - b.size.y - step
@@ -690,7 +635,7 @@ static func _stripes(body: Array, face: PackedVector2Array, b: Rect2, c: Color) 
 		x += step
 
 
-static func _specks(body: Array, rng: RandomNumberGenerator, face: PackedVector2Array, b: Rect2, n: int, c: Color, r0: float, r1: float) -> void:
+static func _specks(body: RefCounted, rng: RandomNumberGenerator, face: PackedVector2Array, b: Rect2, n: int, c: Color, r0: float, r1: float) -> void:
 	var tries := 0
 	var placed := 0
 	while placed < n and tries < n * 8:
@@ -702,7 +647,7 @@ static func _specks(body: Array, rng: RandomNumberGenerator, face: PackedVector2
 			placed += 1
 
 
-static func _sheen(body: Array, rim: PackedVector2Array, b: Rect2) -> void:
+static func _sheen(body: RefCounted, rim: PackedVector2Array, b: Rect2) -> void:
 	var cen := b.get_center()
 	var pts := PackedVector2Array()
 	var cols := PackedColorArray()
@@ -721,7 +666,7 @@ static func _sheen(body: Array, rim: PackedVector2Array, b: Rect2) -> void:
 	_cline(body, pts, cols, 4.0)
 
 
-static func _spots(body: Array, rng: RandomNumberGenerator, face: PackedVector2Array, b: Rect2, cd: Color, cl: Color) -> void:
+static func _spots(body: RefCounted, rng: RandomNumberGenerator, face: PackedVector2Array, b: Rect2, cd: Color, cl: Color) -> void:
 	var n := int(clampf(b.size.x * b.size.y / 2500.0, 2, 10))
 	for i in n:
 		var p := Vector2(rng.randf_range(b.position.x, b.end.x), rng.randf_range(b.position.y + b.size.y * 0.3, b.end.y))
@@ -732,7 +677,7 @@ static func _spots(body: Array, rng: RandomNumberGenerator, face: PackedVector2A
 			_poly(body, q, a(cl, 0.35))
 
 
-static func _tufts(body: Array, rng: RandomNumberGenerator, pts: PackedVector2Array, b: Rect2, moss: Color) -> void:
+static func _tufts(body: RefCounted, rng: RandomNumberGenerator, pts: PackedVector2Array, b: Rect2, moss: Color) -> void:
 	for seg in _top_edges(pts):
 		var s: PackedVector2Array = seg
 		if s.size() < 2:
@@ -815,7 +760,7 @@ static func _rocky(pts: PackedVector2Array, rng: RandomNumberGenerator, amp: flo
 	return out
 
 
-static func _craters(body: Array, rng: RandomNumberGenerator, face: PackedVector2Array, b: Rect2, cd: Color, cl: Color) -> void:
+static func _craters(body: RefCounted, rng: RandomNumberGenerator, face: PackedVector2Array, b: Rect2, cd: Color, cl: Color) -> void:
 	var n := int(clampf(b.size.x * b.size.y / 5000.0, 1, 7))
 	for i in n:
 		var r := rng.randf_range(4.0, minf(14.0, minf(b.size.x, b.size.y) * 0.22))
@@ -828,7 +773,7 @@ static func _craters(body: Array, rng: RandomNumberGenerator, face: PackedVector
 			_poly(body, q, a(cd.darkened(0.3), 0.55))
 
 
-static func _grain(body: Array, rng: RandomNumberGenerator, face: PackedVector2Array, b: Rect2, cd: Color) -> void:
+static func _grain(body: RefCounted, rng: RandomNumberGenerator, face: PackedVector2Array, b: Rect2, cd: Color) -> void:
 	var y := b.position.y + 9.0
 	while y < b.end.y - 4.0:
 		var ln := PackedVector2Array()
@@ -858,7 +803,7 @@ static func _grain(body: Array, rng: RandomNumberGenerator, face: PackedVector2A
 			_poly(body, q, a(cd, 0.55))
 
 
-static func _leaves(body: Array, rng: RandomNumberGenerator, pts: PackedVector2Array, b: Rect2, c: Color) -> void:
+static func _leaves(body: RefCounted, rng: RandomNumberGenerator, pts: PackedVector2Array, b: Rect2, c: Color) -> void:
 	var leaf := Color.from_hsv(0.3, 0.62, 0.62).lerp(c, 0.15)
 	for seg in _top_edges(pts):
 		var s: PackedVector2Array = seg
@@ -881,7 +826,7 @@ static func _leaves(body: Array, rng: RandomNumberGenerator, pts: PackedVector2A
 				_line(body, PackedVector2Array([p, tip]), lc.darkened(0.3), 1.2)
 
 
-static func _facets(body: Array, pts: PackedVector2Array, b: Rect2, c: Color, cl: Color, cd: Color) -> void:
+static func _facets(body: RefCounted, pts: PackedVector2Array, b: Rect2, c: Color, cl: Color, cd: Color) -> void:
 	var inset := clampf(minf(b.size.x, b.size.y) * 0.22, 5.0, 16.0)
 	var inner := PackedVector2Array()
 	var cen := centroid(pts)
@@ -924,7 +869,7 @@ static func _facets(body: Array, pts: PackedVector2Array, b: Rect2, c: Color, cl
 		_line(body, closed(inner), a(cl.lightened(0.6), 0.6), 1.2)
 
 
-static func _frost(body: Array, rng: RandomNumberGenerator, pts: PackedVector2Array, b: Rect2) -> void:
+static func _frost(body: RefCounted, rng: RandomNumberGenerator, pts: PackedVector2Array, b: Rect2) -> void:
 	var grown := offset(pts, 2.5)
 	if grown.size() < 3:
 		return
@@ -941,7 +886,7 @@ static func _frost(body: Array, rng: RandomNumberGenerator, pts: PackedVector2Ar
 				_poly(body, q, Color(1, 1, 1, 0.92))
 
 
-static func _icicles(body: Array, rng: RandomNumberGenerator, pts: PackedVector2Array, b: Rect2, cl: Color) -> void:
+static func _icicles(body: RefCounted, rng: RandomNumberGenerator, pts: PackedVector2Array, b: Rect2, cl: Color) -> void:
 	for seg in _bottom_edges(pts):
 		var s: PackedVector2Array = seg
 		var L := 0.0
@@ -956,7 +901,7 @@ static func _icicles(body: Array, rng: RandomNumberGenerator, pts: PackedVector2
 			_gpoly(body, tri, PackedColorArray([a(cl, 0.95), a(cl, 0.95), Color(1, 1, 1, 0.9)]))
 
 
-static func _cracks(body: Array, rng: RandomNumberGenerator, face: PackedVector2Array, b: Rect2, c: Color, w: float, n: int) -> void:
+static func _cracks(body: RefCounted, rng: RandomNumberGenerator, face: PackedVector2Array, b: Rect2, c: Color, w: float, n: int) -> void:
 	for seg in _crack_paths(rng, face, b, n):
 		_line(body, seg, c, w)
 
@@ -984,11 +929,25 @@ static func _crack_paths(rng: RandomNumberGenerator, face: PackedVector2Array, b
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Hazards (immediate, animated)
+# Hazards (built into MeshKit buffers; animated parts are cached and moved by node transforms)
 # ---------------------------------------------------------------------------------------------------------------
 
+## Warning triangle with "!" — used by telegraphs.
+static func warn_icon(m: RefCounted, c: Vector2, s: float, style: Dictionary, alpha: float) -> void:
+	if alpha <= 0.01:
+		return
+	var w := warning(style)
+	var tri := PackedVector2Array([c + Vector2(0, -s), c + Vector2(s * 1.05, s * 0.75), c + Vector2(-s * 1.05, s * 0.75)])
+	m.convex(shifted(tri, Vector2(0, 3)), Color(0, 0, 0, 0.22 * alpha))
+	m.convex(tri, a(w, alpha))
+	m.line(tri, a(w.darkened(0.45), alpha), 2.5, true)
+	var ink := Color(0.18, 0.08, 0.1, alpha)
+	m.seg(c + Vector2(0, -s * 0.45), c + Vector2(0, s * 0.18), ink, s * 0.2)
+	m.circle(c + Vector2(0, s * 0.45), s * 0.11, ink, 8)
+
+
 ## Row of spikes along segment a->b, pointing toward `nrm` (unit), height h.
-static func spikes(ci: CanvasItem, pa: Vector2, pb: Vector2, nrm: Vector2, h: float, style: Dictionary, t: float, spacing: float = 0.0) -> void:
+static func spikes(m: RefCounted, pa: Vector2, pb: Vector2, nrm: Vector2, h: float, style: Dictionary, spacing: float = 0.0) -> void:
 	var L := pa.distance_to(pb)
 	if L < 4.0:
 		return
@@ -1015,6 +974,15 @@ static func spikes(ci: CanvasItem, pa: Vector2, pb: Vector2, nrm: Vector2, h: fl
 		lt = warning(style).lerp(hz, 0.35)
 	elif s == "aurora":
 		lt = hz.lerp(Color.WHITE, 0.45)
+	var shadow := Color(0, 0, 0, 0.16)
+	for i in n:
+		var b0 := pa + u * (bw * i)
+		var b1 := b0 + u * bw
+		var mid := (b0 + b1) * 0.5
+		var tip := mid + nrm * h
+		if s == "jungle":
+			tip += u * h * 0.22
+		m.tri(b0 + Vector2(0, 3), tip + Vector2(0, 3), b1 + Vector2(0, 3), shadow)
 	for i in n:
 		var b0 := pa + u * (bw * i)
 		var b1 := b0 + u * bw
@@ -1023,36 +991,35 @@ static func spikes(ci: CanvasItem, pa: Vector2, pb: Vector2, nrm: Vector2, h: fl
 		if s == "jungle":
 			tip += u * h * 0.22
 		var tri := PackedVector2Array([b0, tip, b1])
-		ci.draw_colored_polygon(shifted(tri, Vector2(0, 3)), Color(0, 0, 0, 0.16))
 		match s:
 			"neon":
-				ci.draw_colored_polygon(tri, Color(hd.darkened(0.6), 0.92))
-				ci.draw_polyline(closed(tri), hl, 2.2, true)
+				m.tri(b0, tip, b1, Color(hd.darkened(0.6), 0.92))
+				m.line(tri, hl, 2.2, true)
 			"crystal":
 				var kp := mid + nrm * h * 0.2
-				ci.draw_colored_polygon(PackedVector2Array([b0, tip, kp]), hl)
-				ci.draw_colored_polygon(PackedVector2Array([kp, tip, b1]), dk)
-				ci.draw_colored_polygon(PackedVector2Array([b0, kp, b1]), hz)
-				ci.draw_polyline(closed(tri), ink, 1.6, true)
+				m.tri(b0, tip, kp, hl)
+				m.tri(kp, tip, b1, dk)
+				m.tri(b0, kp, b1, hz)
+				m.line(tri, ink, 1.6, true)
 			_:
-				ci.draw_polygon(PackedVector2Array([b0, tip, mid]), PackedColorArray([lt, tipc, hz.lightened(0.12)]))
-				ci.draw_polygon(PackedVector2Array([mid, tip, b1]), PackedColorArray([hz, tipc.lerp(hz, 0.5), dk]))
-				ci.draw_line(b0.lerp(tip, 0.25), b0.lerp(tip, 0.75), Color(1, 1, 1, 0.6), 1.6, true)
-				ci.draw_polyline(closed(tri), ink, 1.8, true)
+				m.tri3(b0, tip, mid, lt, tipc, hz.lightened(0.12))
+				m.tri3(mid, tip, b1, hz, tipc.lerp(hz, 0.5), dk)
+				m.seg(b0.lerp(tip, 0.25), b0.lerp(tip, 0.75), Color(1, 1, 1, 0.6), 1.6)
+				m.line(tri, ink, 1.8, true)
 	# base strip
-	var base := PackedVector2Array([pa, pb, pb + nrm * h * 0.16, pa + nrm * h * 0.16])
-	ci.draw_colored_polygon(base, dk)
+	m.quad(pa, pb, pb + nrm * h * 0.16, pa + nrm * h * 0.16, dk)
 
 
-static func spike_glow(ci: CanvasItem, pa: Vector2, pb: Vector2, nrm: Vector2, h: float, style: Dictionary, t: float) -> void:
-	var k := 0.55 + 0.45 * sin(t * 5.0)
+static func spike_glow(m: RefCounted, pa: Vector2, pb: Vector2, nrm: Vector2, h: float, style: Dictionary) -> void:
 	var g := hglow(style)
 	var amt := 0.45 if is_dark(style) else 0.26
-	glow_segment(ci, pa + nrm * h * 0.45, pb + nrm * h * 0.45, h * 1.3, a(g, amt * k), a(g, 0.0))
+	m.set_fx(5.0, 0.0, gflags(style))
+	m.glow_seg(pa + nrm * h * 0.45, pb + nrm * h * 0.45, h * 1.3, a(g, amt), a(g, 0.0))
+	m.reset_fx()
 
 
-## Spinning saw blade.
-static func saw(ci: CanvasItem, c: Vector2, r: float, ang: float, style: Dictionary, t: float) -> void:
+## Spinning saw blade centred at c, at rotation ang (build once at ang 0 and rotate the node).
+static func saw(m: RefCounted, c: Vector2, r: float, ang: float, style: Dictionary) -> void:
 	var s := sid(style)
 	var hz := hazard(style)
 	var hd := hz.darkened(0.22)
@@ -1073,77 +1040,75 @@ static func saw(ci: CanvasItem, c: Vector2, r: float, ang: float, style: Diction
 		for p in [p0, p1, p2]:
 			var lit := clampf(((p as Vector2) - c).normalized().dot(-LIGHT_DIR) * 0.5 + 0.5, 0.0, 1.0)
 			cols.append(hd.lerp(hl, lit))
-	ci.draw_colored_polygon(shifted(pts, Vector2(0, 5)), Color(0, 0, 0, 0.2))
 	if s == "neon":
-		ci.draw_colored_polygon(pts, Color(hd.darkened(0.6), 0.95))
-		outline(ci, pts, hl, 2.5)
+		m.poly(pts, Color(hd.darkened(0.6), 0.95))
+		m.line(pts, hl, 2.5, true)
 	else:
-		ci.draw_polygon(pts, cols)
-		outline(ci, pts, hz.darkened(0.6), 2.0)
-	# disc
-	var disc := circle_pts(c, r * 0.66, 28)
+		m.gpoly(pts, cols)
+		m.line(pts, hz.darkened(0.6), 2.0, true)
+	var disc := circle_pts(c, r * 0.66, 24)
 	var dark_metal := Color(0.22, 0.2, 0.26) if s != "candy" and s != "bubble" else hd
-	ci.draw_polygon(disc, lgrad(disc, hz.lerp(Color.WHITE, 0.25), hz.darkened(0.2)))
-	# radial slots (rotate with blade)
+	m.gpoly(disc, lgrad(disc, hz.lerp(Color.WHITE, 0.25), hz.darkened(0.2)))
 	for i in 4:
 		var aa := ang + TAU * float(i) / 4.0 + 0.4
 		var q0 := c + Vector2(cos(aa), sin(aa)) * r * 0.28
 		var q1 := c + Vector2(cos(aa + 0.5), sin(aa + 0.5)) * r * 0.55
-		ci.draw_line(q0, q1, a(hd, 0.75), maxf(2.0, r * 0.09), true)
-	outline(ci, disc, hz.darkened(0.5), 1.6)
-	ci.draw_arc(c, r * 0.5, PI * 1.05, PI * 1.55, 12, Color(1, 1, 1, 0.55), 2.5, true)
-	# hub
-	ci.draw_circle(c, r * 0.22, dark_metal)
-	ci.draw_circle(c, r * 0.13, hl.lerp(Color.WHITE, 0.5))
-	ci.draw_circle(c + Vector2(-r * 0.05, -r * 0.05), r * 0.05, Color.WHITE)
+		m.seg(q0, q1, a(hd, 0.75), maxf(2.0, r * 0.09))
+	m.line(disc, hz.darkened(0.5), 1.6, true)
+	m.circle(c, r * 0.22, dark_metal, 14)
+	m.circle(c, r * 0.13, hl.lerp(Color.WHITE, 0.5), 10)
 
 
-static func saw_glow(ci: CanvasItem, c: Vector2, r: float, style: Dictionary, t: float) -> void:
-	var k := 0.6 + 0.4 * sin(t * 6.0)
-	var amt := 0.5 if is_dark(style) else 0.3
-	fan(ci, c, r * 1.7, a(hglow(style), amt * k), a(hglow(style), 0.0), 28)
+## Non-rotating saw extras (drop shadow, glow, static specular arc) drawn under/over the spinning disc.
+static func saw_under(m: RefCounted, c: Vector2, r: float, style: Dictionary) -> void:
+	if Tuning.quality >= 1:
+		var amt := 0.5 if is_dark(style) else 0.3
+		m.set_fx(6.0, 0.0, gflags(style))
+		m.fan(c, r * 1.7, a(hglow(style), amt), a(hglow(style), 0.0), 24)
+		m.reset_fx()
+	m.circle(c + Vector2(0, 5), r * 0.92, Color(0, 0, 0, 0.2), 20)
 
 
-## Hazard bar along +X from x0 to x1 (in local frame, call after draw_set_transform), half-thickness hw.
-static func hazard_bar(ci: CanvasItem, x0: float, x1: float, hw: float, style: Dictionary, t: float) -> void:
+static func saw_over(m: RefCounted, c: Vector2, r: float) -> void:
+	m.arc(c, r * 0.5, PI * 1.05, PI * 1.55, Color(1, 1, 1, 0.55), 2.5, 8)
+	m.circle(c + Vector2(-r * 0.05, -r * 0.05), r * 0.05, Color.WHITE, 8)
+
+
+## Hazard bar along +X from x0 to x1 (local frame), half-thickness hw.
+static func hazard_bar(m: RefCounted, x0: float, x1: float, hw: float, style: Dictionary) -> void:
 	var s := sid(style)
 	var hz := hazard(style)
 	var ink := hz.darkened(0.6)
 	var hl := hz.lightened(0.35)
 	var w := warning(style)
-	# edge teeth (outside the forgiving hit capsule)
 	var tn := int((x1 - x0) / (hw * 1.5))
 	for i in tn:
 		var tx := x0 + hw * 1.2 + float(i) * (x1 - x0 - hw * 2.4) / float(maxi(1, tn - 1))
 		for sg: float in [-1.0, 1.0]:
 			var tri := PackedVector2Array([Vector2(tx - hw * 0.5, sg * hw * 0.7), Vector2(tx, sg * hw * 1.55), Vector2(tx + hw * 0.5, sg * hw * 0.7)])
 			if s == "neon":
-				ci.draw_polyline(closed(tri), hl, 1.6, true)
+				m.line(tri, hl, 1.6, true)
 			else:
-				ci.draw_colored_polygon(tri, hz.lightened(0.15) if sg < 0.0 else hz.darkened(0.1))
-				ci.draw_polyline(closed(tri), ink, 1.4, true)
+				m.convex(tri, hz.lightened(0.15) if sg < 0.0 else hz.darkened(0.1))
+				m.line(tri, ink, 1.4, true)
 	var body := pill(Vector2(x0, 0), Vector2(x1, 0), hw, 6)
-	ci.draw_colored_polygon(shifted(body, Vector2(0, 4)), Color(0, 0, 0, 0.16))
 	if s == "neon":
-		ci.draw_colored_polygon(body, Color(hz.darkened(0.7), 0.95))
+		m.convex(body, Color(hz.darkened(0.7), 0.95))
 	else:
-		ci.draw_polygon(body, vgrad(body, hl, hz.darkened(0.12)))
-	# warning stripes along bar
+		m.gpoly(body, vgrad(body, hl, hz.darkened(0.12)))
 	var step := hw * 2.4
 	var x := x0 + hw * 0.6
 	var stripe_c := w if s != "neon" else hz
 	while x < x1 - hw * 1.6:
-		var band := PackedVector2Array([Vector2(x, hw * 0.62), Vector2(x + hw * 0.8, hw * 0.62), Vector2(x + hw * 1.4, -hw * 0.62), Vector2(x + hw * 0.6, -hw * 0.62)])
-		ci.draw_colored_polygon(band, a(stripe_c, 0.95))
+		m.quad(Vector2(x, hw * 0.62), Vector2(x + hw * 0.8, hw * 0.62), Vector2(x + hw * 1.4, -hw * 0.62), Vector2(x + hw * 0.6, -hw * 0.62), a(stripe_c, 0.95))
 		x += step
-	ci.draw_line(Vector2(x0 + hw * 0.4, -hw * 0.55), Vector2(x1 - hw * 0.6, -hw * 0.55), Color(1, 1, 1, 0.55), 2.2, true)
-	outline(ci, body, ink if s != "neon" else hl, 2.4)
-	# tip cap
-	ci.draw_circle(Vector2(x1 - hw * 0.5, 0), hw * 0.42, hl.lerp(Color.WHITE, 0.5))
+	m.seg(Vector2(x0 + hw * 0.4, -hw * 0.55), Vector2(x1 - hw * 0.6, -hw * 0.55), Color(1, 1, 1, 0.55), 2.2)
+	m.line(body, ink if s != "neon" else hl, 2.4, true)
+	m.circle(Vector2(x1 - hw * 0.5, 0), hw * 0.42, hl.lerp(Color.WHITE, 0.5), 10)
 
 
-## Spiky orb (magnet core). spin = rotation of spikes.
-static func spiky_orb(ci: CanvasItem, c: Vector2, r: float, spin: float, style: Dictionary, t: float) -> void:
+## Spiky orb (magnet core), spikes at rotation `spin`.
+static func spiky_orb(m: RefCounted, c: Vector2, r: float, spin: float, style: Dictionary) -> void:
 	var s := sid(style)
 	var hz := hazard(style)
 	var hd := hz.darkened(0.45)
@@ -1154,61 +1119,91 @@ static func spiky_orb(ci: CanvasItem, c: Vector2, r: float, spin: float, style: 
 		var ang := spin + TAU * float(i) / float(n * 2)
 		var rr := r * 1.42 if i % 2 == 0 else r * 0.92
 		star.append(c + Vector2(cos(ang), sin(ang)) * rr)
-	ci.draw_colored_polygon(shifted(star, Vector2(0, 5)), Color(0, 0, 0, 0.2))
 	if s == "neon":
-		ci.draw_colored_polygon(star, Color(hd.darkened(0.6), 0.95))
-		outline(ci, star, hl, 2.2)
+		m.poly(star, Color(hd.darkened(0.6), 0.95))
+		m.line(star, hl, 2.2, true)
 	else:
-		ci.draw_polygon(star, lgrad(star, hl, hd))
-		outline(ci, star, hd.darkened(0.3), 1.6)
-	var core := circle_pts(c, r, 28)
-	ci.draw_polygon(core, lgrad(core, hl.lerp(Color.WHITE, 0.2), hz.darkened(0.25)))
-	outline(ci, core, hd, 1.6)
-	# magnet "U" mark
+		m.gpoly(star, lgrad(star, hl, hd))
+		m.line(star, hd.darkened(0.3), 1.6, true)
+	var core := circle_pts(c, r, 24)
+	m.gpoly(core, lgrad(core, hl.lerp(Color.WHITE, 0.2), hz.darkened(0.25)))
+	m.line(core, hd, 1.6, true)
+
+
+static func orb_face(m: RefCounted, c: Vector2, r: float, style: Dictionary) -> void:
 	var w := warning(style)
-	ci.draw_arc(c + Vector2(0, -r * 0.05), r * 0.42, 0.15, PI - 0.15, 14, a(Color.WHITE, 0.95), r * 0.18, true)
-	ci.draw_line(c + Vector2(-r * 0.42, -r * 0.05), c + Vector2(-r * 0.42, -r * 0.42), w, r * 0.18, true)
-	ci.draw_line(c + Vector2(r * 0.42, -r * 0.05), c + Vector2(r * 0.42, -r * 0.42), w, r * 0.18, true)
-	ci.draw_arc(c, r * 0.72, PI * 1.08, PI * 1.5, 10, Color(1, 1, 1, 0.6), 3.0, true)
+	m.arc(c + Vector2(0, -r * 0.05), r * 0.42, 0.15, PI - 0.15, Color(1, 1, 1, 0.95), r * 0.18, 10)
+	m.seg(c + Vector2(-r * 0.42, -r * 0.05), c + Vector2(-r * 0.42, -r * 0.42), w, r * 0.18)
+	m.seg(c + Vector2(r * 0.42, -r * 0.05), c + Vector2(r * 0.42, -r * 0.42), w, r * 0.18)
+	m.arc(c, r * 0.72, PI * 1.08, PI * 1.5, Color(1, 1, 1, 0.6), 3.0, 8)
 
 
 ## Laser beam (on): core + colour body. k = intensity 0..1.
-static func beam(ci: CanvasItem, pa: Vector2, pb: Vector2, hw: float, style: Dictionary, t: float, k: float) -> void:
+static func beam(m: RefCounted, pa: Vector2, pb: Vector2, hw: float, style: Dictionary, t: float, k: float) -> void:
 	var hz := hazard(style)
 	var flick := 0.88 + 0.12 * sin(t * 47.0)
 	var w := hw * (0.8 + 0.2 * k) * flick
-	ci.draw_line(pa, pb, a(hz, 0.35 * k), w * 3.6, true)
-	ci.draw_line(pa, pb, a(hz, 0.95 * k), w * 1.9, true)
-	ci.draw_line(pa, pb, a(hz.lightened(0.55), k), w * 1.05, true)
-	ci.draw_line(pa, pb, a(Color(1, 1, 0.97), k), maxf(2.0, w * 0.45), true)
-	# travelling energy blips
+	m.seg(pa, pb, a(hz, 0.35 * k), w * 3.6)
+	m.seg(pa, pb, a(hz, 0.95 * k), w * 1.9)
+	m.seg(pa, pb, a(hz.lightened(0.55), k), w * 1.05)
+	m.seg(pa, pb, a(Color(1, 1, 0.97), k), maxf(2.0, w * 0.45))
 	var L := pa.distance_to(pb)
 	if L > 1.0:
 		var u := (pb - pa) / L
 		var s := fposmod(t * 520.0, 60.0)
 		while s < L:
-			ci.draw_line(pa + u * s, pa + u * minf(L, s + 14.0), a(Color.WHITE, 0.6 * k), w * 0.9, true)
+			m.seg(pa + u * s, pa + u * minf(L, s + 14.0), a(Color.WHITE, 0.6 * k), w * 0.9)
 			s += 60.0
 
 
-static func beam_glow(ci: CanvasItem, pa: Vector2, pb: Vector2, hw: float, style: Dictionary, t: float, k: float) -> void:
+static func beam_glow(m: RefCounted, pa: Vector2, pb: Vector2, hw: float, style: Dictionary, k: float) -> void:
 	var amt := 0.6 if is_dark(style) else 0.38
-	glow_segment(ci, pa, pb, hw * 5.0, a(hglow(style), amt * k), a(hglow(style), 0.0))
+	m.set_fx(0.0, 0.0, gflags(style))
+	m.glow_seg(pa, pb, hw * 5.0, a(hglow(style), amt * k), a(hglow(style), 0.0))
+	m.reset_fx()
 
 
 ## High-contrast marching warning dashes (dark under-stroke + warning colour), k = 0..1 strength.
-static func warn_dash(ci: CanvasItem, pa: Vector2, pb: Vector2, style: Dictionary, t: float, k: float, w: float = 4.0) -> void:
+static func warn_dash(m: RefCounted, pa: Vector2, pb: Vector2, style: Dictionary, t: float, k: float, w: float = 4.0) -> void:
 	if k <= 0.01:
 		return
 	var wc := warning(style)
 	var ink := Color(0.16, 0.06, 0.1)
-	dashed(ci, pa, pb, Color(ink, 0.6 * k), w + 4.0, 14.0, 10.0, t * 90.0)
-	dashed(ci, pa, pb, a(wc.lightened(0.15), minf(1.0, k * 1.5)), w, 14.0, 10.0, t * 90.0)
+	m.dashed(pa, pb, Color(ink, 0.6 * k), w + 4.0, 14.0, 10.0, t * 90.0)
+	m.dashed(pa, pb, a(wc.lightened(0.15), minf(1.0, k * 1.5)), w, 14.0, 10.0, t * 90.0)
 
 
 ## Telegraph: animated dashed warning line; f = 0..1 progress to firing.
-static func beam_warning(ci: CanvasItem, pa: Vector2, pb: Vector2, style: Dictionary, t: float, f: float) -> void:
+static func beam_warning(m: RefCounted, pa: Vector2, pb: Vector2, style: Dictionary, t: float, f: float) -> void:
 	var blink := 0.75 + 0.25 * sin(t * lerpf(10.0, 26.0, f))
 	if f > 0.35:
-		ci.draw_line(pa, pb, a(hazard(style), 0.25 + 0.5 * (f - 0.35)), 2.0 + 3.0 * f, true)
-	warn_dash(ci, pa, pb, style, t, blink, 5.0)
+		m.seg(pa, pb, a(hazard(style), 0.25 + 0.5 * (f - 0.35)), 2.0 + 3.0 * f)
+	warn_dash(m, pa, pb, style, t, blink, 5.0)
+
+
+## Little cartoon eye (white + pupil looking along `look`), used by chompers / the chaser.
+static func eye(m: RefCounted, c: Vector2, r: float, look: Vector2, lid: float = 0.0, iris: Color = Color(0.12, 0.06, 0.1)) -> void:
+	m.circle(c + Vector2(0, 2), r * 1.08, Color(0, 0, 0, 0.25), 14)
+	m.circle(c, r, Color(1, 1, 1), 16)
+	var pp := c + look.limit_length(1.0) * r * 0.42
+	m.circle(pp, r * 0.52, iris, 12)
+	m.circle(pp + Vector2(-r * 0.18, -r * 0.2), r * 0.17, Color(1, 1, 1, 0.9), 8)
+	if lid > 0.01:
+		# upper lid (angry/telegraph squint)
+		var y := c.y - r + r * 2.0 * clampf(lid, 0.0, 1.0) * 0.6
+		var pts := PackedVector2Array()
+		for i in 9:
+			var ang := PI + PI * float(i) / 8.0
+			var q := c + Vector2(cos(ang), sin(ang)) * (r + 1.0)
+			pts.append(Vector2(q.x, minf(q.y, y)))
+		pts.append(Vector2(c.x + r + 1.0, y))
+		pts.append(Vector2(c.x - r - 1.0, y))
+		m.convex(pts, Color(0.1, 0.05, 0.08, 0.95))
+
+
+## Debris shard (a small irregular triangle) — used by smash breakups.
+static func shard(m: RefCounted, c: Vector2, s: float, rot: float, col_: Color) -> void:
+	var p0 := c + Vector2(cos(rot), sin(rot)) * s
+	var p1 := c + Vector2(cos(rot + 2.3), sin(rot + 2.3)) * s * 0.8
+	var p2 := c + Vector2(cos(rot + 4.1), sin(rot + 4.1)) * s * 0.65
+	m.tri3(p0, p1, p2, col_.lightened(0.25), col_, col_.darkened(0.25))

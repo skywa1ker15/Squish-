@@ -16,19 +16,11 @@ func _build() -> void:
 	rect = Rect2(x - w * 0.5, y - h * 0.5, w, h)
 	corner = params.get("r", minf(20.0, minf(w, h) * 0.32))
 	height = absf(y) * 2.0 + h + 30.0
+	pivot = rect.get_center()
+	squish_axes = Vector2(1, 1)
+	breathe = 0.012
 	skin = Art.build_solid(Art.rrect(rect, corner), style, rseed)
-
-
-func _draw() -> void:
-	Art.draw_skin(self, skin, "body", t)
-
-
-func _draw_glow_back() -> void:
-	Art.draw_skin(glow_back, skin, "glow_back", t)
-
-
-func _draw_glow_front() -> void:
-	Art.draw_skin(glow_front, skin, "glow_front", t)
+	set_mesh(Art.solid_mesh(skin))
 
 
 func _on_register(cw: CollisionWorld) -> void:

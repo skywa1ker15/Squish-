@@ -56,6 +56,31 @@ func library() -> Array:
 		# --- level 8+ ---------------------------------------------------------------------------------------
 		_p("laser_blades", 8, 14, 0.8, 640, true, "laser", ["laser", "blade"], b_laser_blades),
 		_p("spinner_gauntlet", 9, 14, 0.7, 800, true, "", ["spinner", "blade"], b_spinner_gauntlet),
+		# --- new kinds ----------------------------------------------------------------------------------------
+		_p("jelly_choice", 1, 14, 0.9, 380, false, "", ["jelly_wall"], b_jelly_choice),
+		_p("chomper_alley", 2, 14, 1.0, 660, false, "", ["chomper"], b_chomper_alley),
+		_p("fan_drift", 2, 14, 0.8, 440, false, "", ["fan"], b_fan_drift),
+		_p("goo_field", 2, 14, 0.7, 580, false, "", ["goo_puddle"], b_goo_field),
+		_p("jelly_stack", 3, 14, 0.8, 660, false, "", ["jelly_wall"], b_jelly_stack),
+		_p("ring_gate", 3, 14, 0.8, 460, false, "", ["ring_gate"], b_ring_gate),
+		_p("rain_lanes", 3, 14, 0.9, 660, false, "", ["rain"], b_rain_lanes),
+		_p("gate_beat", 4, 14, 0.7, 860, false, "", ["pulse_gap"], b_gate_beat),
+		_p("choice_lanes", 4, 14, 0.8, 700, false, "", ["spike_row", "blade"], b_choice_lanes),
+		_p("ring_rhythm", 6, 14, 0.6, 780, false, "", ["ring_gate"], b_ring_rhythm),
+		_p("laser_beat", 6, 14, 0.7, 640, false, "laser", ["laser"], b_laser_beat),
+		_p("fan_spikes", 6, 14, 0.6, 620, true, "", ["fan", "spike_row"], b_fan_spikes),
+		# --- breathers (droplet art; favoured right after a hard pattern) ---------------------------------
+		_p("breather_heart", 0, 14, 0.5, 440, false, "", [], b_breather_heart, {"grace": true, "breather": true}),
+		_p("breather_spiral", 0, 14, 0.5, 500, false, "", [], b_breather_spiral, {"grace": true, "breather": true}),
+		_p("breather_wave", 0, 14, 0.5, 560, false, "", [], b_breather_wave, {"grace": true, "breather": true}),
+		# --- themed set-pieces (one per tier; also the backbone of the gauntlet event) -------------------
+		_p("jelly_factory", 4, 14, 0.5, 940, true, "", ["jelly_wall", "bouncer", "goo_puddle"], b_jelly_factory, {"set_piece": true, "gap_extra": 40.0}),
+		_p("storm_front", 6, 14, 0.5, 900, true, "", ["rain", "fan"], b_storm_front, {"set_piece": true, "gap_extra": 40.0}),
+		_p("chomp_canyon", 7, 14, 0.5, 900, true, "", ["chomper", "spike_row"], b_chomp_canyon, {"set_piece": true, "gap_extra": 40.0}),
+		_p("laser_disco", 8, 14, 0.45, 860, true, "laser", ["laser", "ring_gate"], b_laser_disco, {"set_piece": true, "gap_extra": 40.0}),
+		_p("doom_spiral", 10, 14, 0.45, 860, true, "", ["ring_gate", "blade"], b_doom_spiral, {"set_piece": true, "gap_extra": 40.0}),
+		# --- event-only bands ---------------------------------------------------------------------------
+		_p("reward_chest", 0, 14, 0.0, 460, false, "", ["jelly_wall"], b_reward_chest, {"event_only": true}),
 	]
 
 
@@ -598,4 +623,348 @@ func b_spinner_gauntlet(gen, y0: float, _lvl: int) -> float:
 	gen.add("spinner", y0 - 620.0, {"cx": c2, "L": L, "hw": 12.0, "speed": -sp, "phase": gen.rf(0.0, TAU)})
 	gen.drop_path(PackedVector2Array([Vector2(gen.X(560.0), y0 - 30.0), Vector2(gen.X(590.0), y0 - 180.0), Vector2(gen.X(470.0), y0 - 400.0),
 		Vector2(gen.X(300.0), y0 - 520.0), Vector2(gen.X(160.0), y0 - 620.0), Vector2(gen.X(260.0), y0 - 780.0)]), 58.0)
+	return h
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# New kinds: jelly walls, chompers, fans, goo, rings, rain
+# ---------------------------------------------------------------------------------------------------------------
+
+## Choice: dash through the jelly (rare inside + risky line behind it) or steer around through the free gap.
+func b_jelly_choice(gen, y0: float, _lvl: int) -> float:
+	var h := 380.0
+	var gw: float = gen.by_level(240.0, 196.0)
+	var y := y0 - 190.0
+	var jx1 := W - gw
+	gen.add("jelly_wall", y, {"x0": gen.X(-60.0), "x1": gen.X(jx1), "th": 70.0, "drops": 6, "rare": true})
+	var jc: float = gen.X(jx1 * 0.5)
+	gen.drop_line(Vector2(jc, y0 - 30.0), Vector2(jc, y + 70.0), 2, true)
+	gen.drop_line(Vector2(jc, y - 70.0), Vector2(jc, y0 - h + 20.0), 2, true)
+	var gx: float = gen.X(W - gw * 0.5)
+	gen.drop_line(Vector2(gx, y0 - 30.0), Vector2(gx, y0 - h + 30.0), 5)
+	return h
+
+
+func b_jelly_stack(gen, y0: float, _lvl: int) -> float:
+	var h := 660.0
+	var gw: float = gen.by_level(240.0, 200.0)
+	var route := PackedVector2Array([Vector2(360, y0 - 10.0)])
+	for i in 3:
+		var y := y0 - 110.0 - float(i) * 220.0
+		var left_open := i % 2 == 0
+		var x0 := gw if left_open else -60.0
+		var x1 := W + 60.0 if left_open else W - gw
+		gen.add("jelly_wall", y, {"x0": gen.X(x0), "x1": gen.X(x1), "th": 56.0, "drops": 4, "rare": i == 1})
+		route.append(Vector2(gen.X(gw * 0.5 if left_open else W - gw * 0.5), y))
+	route.append(Vector2(360, y0 - h + 20.0))
+	gen.drop_path(route, 60.0)
+	return h
+
+
+## Rhythmic: chompers alternate sides and bite in sequence (phase steps of 1/3), droplets weave away from them.
+func b_chomper_alley(gen, y0: float, _lvl: int) -> float:
+	var h := 660.0
+	var period: float = gen.by_level(2.9, 2.2)
+	var reach: float = gen.by_level(200.0, 255.0)
+	var ph0: float = gen.rf(0.0, 1.0)
+	var route := PackedVector2Array([Vector2(360, y0 - 10.0)])
+	for i in 3:
+		var y := y0 - 120.0 - float(i) * 210.0
+		var sd: String = gen.side("left" if i % 2 == 0 else "right")
+		gen.add("chomper", y, {"side": sd, "reach": reach, "r": 42.0, "period": period, "phase": fposmod(ph0 + float(i) / 3.0, 1.0)})
+		route.append(Vector2(560.0 if sd == "left" else 160.0, y))
+	route.append(Vector2(360, y0 - h + 20.0))
+	gen.drop_path(route, 58.0)
+	return h
+
+
+## A fan blows across the lane; the droplet trail bends downwind (ride the wind or fight it).
+func b_fan_drift(gen, y0: float, _lvl: int) -> float:
+	var h := 440.0
+	var sd: String = gen.side("left")
+	var sx := 1.0 if sd == "left" else -1.0
+	var wall := 0.0 if sd == "left" else W
+	var y := y0 - 220.0
+	gen.add("fan", y, {"side": sd, "span": 240.0, "strength": gen.by_level(700.0, 1150.0), "reach": 640.0})
+	var pts := PackedVector2Array()
+	for i in 7:
+		var f := float(i) / 6.0
+		pts.append(Vector2(wall + sx * (150.0 + 430.0 * f * f), y + 160.0 - 330.0 * f))
+	gen.drop_path(pts, 58.0, true)
+	return h
+
+
+## Sticky goo patches hold droplets (and you, while the world drags you down); the safe line runs between.
+func b_goo_field(gen, y0: float, _lvl: int) -> float:
+	var h := 580.0
+	var a := Vector2(gen.X(190.0), y0 - 170.0)
+	var b := Vector2(gen.X(530.0), y0 - 410.0)
+	gen.add("goo_puddle", a.y, {"x": a.x, "w": 250.0, "h": 130.0})
+	gen.add("goo_puddle", b.y, {"x": b.x, "w": 250.0, "h": 130.0})
+	gen.drop_arc(a, 50.0, 0.0, TAU * 0.8, 4, true)
+	gen.drop_arc(b, 50.0, 0.0, TAU * 0.8, 4, true)
+	var mx := 360.0
+	gen.drop_path(PackedVector2Array([Vector2(gen.X(470.0), y0 - 20.0), Vector2(mx, y0 - 290.0), Vector2(gen.X(250.0), y0 - h + 30.0)]), 64.0)
+	return h
+
+
+## Timing: slip into the rotating ring through its gap for the rare in the middle, or go around.
+func b_ring_gate(gen, y0: float, _lvl: int) -> float:
+	var h := 460.0
+	var R: float = gen.by_level(150.0, 140.0)
+	var cx: float = gen.X(gen.rf(340.0, 380.0))
+	var c := Vector2(cx, y0 - 230.0)
+	var dir := 1.0 if gen.chance(0.5) else -1.0
+	gen.add("ring_gate", c.y, {"cx": cx, "R": R, "th": 20.0, "gap": gen.by_level(1.55, 1.15), "speed": dir * gen.by_level(0.7, 1.25), "phase": gen.rf(0.0, TAU)})
+	gen.drop(c, true)
+	gen.drop_arc(c, 60.0, 0.0, TAU * 0.83, 5, true)
+	var ox: float = 80.0 if cx > 360.0 else W - 80.0
+	gen.drop_line(Vector2(ox, y0 - 30.0), Vector2(ox, y0 - h + 30.0), 5)
+	return h
+
+
+## Two counter-rotating rings, zig-zag between them.
+func b_ring_rhythm(gen, y0: float, _lvl: int) -> float:
+	var h := 780.0
+	var R: float = gen.by_level(140.0, 132.0)
+	var a := Vector2(gen.X(235.0), y0 - 190.0)
+	var b := Vector2(gen.X(485.0), y0 - 560.0)
+	var spd: float = gen.by_level(0.8, 1.35)
+	gen.add("ring_gate", a.y, {"cx": a.x, "R": R, "th": 20.0, "gap": 1.3, "speed": spd, "phase": gen.rf(0.0, TAU)})
+	gen.add("ring_gate", b.y, {"cx": b.x, "R": R, "th": 20.0, "gap": 1.3, "speed": -spd, "phase": gen.rf(0.0, TAU)})
+	gen.drop(a, true)
+	gen.drop(b, true)
+	gen.drop_path(PackedVector2Array([Vector2(gen.X(600.0), y0 - 30.0), Vector2(gen.X(600.0), y0 - 250.0),
+		Vector2(360.0, y0 - 380.0), Vector2(gen.X(120.0), y0 - 520.0), Vector2(gen.X(120.0), y0 - h + 30.0)]), 62.0)
+	return h
+
+
+## Telegraphed goo rain: each lane warns (dashed column + ground ring) before a drop falls; lanes fire in turn.
+func b_rain_lanes(gen, y0: float, _lvl: int) -> float:
+	var span := 520.0
+	var h := span + 140.0
+	var lanes := [gen.X(150.0), gen.X(400.0), gen.X(650.0)]
+	gen.add("rain", y0 - 20.0 - span * 0.5 - 40.0, {"lanes": lanes, "span": span, "period": gen.by_level(2.9, 2.0),
+		"fall": gen.by_level(380.0, 540.0), "r": 17.0, "phase": gen.rf(0.0, 1.0), "stagger": 1.0 / 3.0})
+	var top := y0 - 40.0
+	gen.drop_line(Vector2(gen.X(275.0), top), Vector2(gen.X(275.0), top - span + 60.0), 4)
+	gen.drop_line(Vector2(gen.X(525.0), top - 60.0), Vector2(gen.X(525.0), top - span + 20.0), 4, true)
+	return h
+
+
+## Beat: three pulsing gates whose phases are synced to the scroll speed, so each one opens just as you arrive.
+func b_gate_beat(gen, y0: float, _lvl: int) -> float:
+	var h := 860.0
+	var period: float = gen.by_level(2.6, 1.9)
+	var speed: float = gen.speed_estimate()
+	var ph0: float = gen.rf(0.0, 1.0)
+	var wmin: float = gen.by_level(230.0, 176.0)
+	var xs := [gen.X(250.0), gen.X(470.0), gen.X(250.0)]
+	var route := PackedVector2Array()
+	for i in 3:
+		var y := y0 - 140.0 - float(i) * 290.0
+		var dy := float(i) * 290.0
+		gen.add("pulse_gap", y, {"gx": xs[i], "w_min": wmin, "w_max": 400.0, "th": 56.0, "period": period,
+			"phase": fposmod(ph0 - dy / maxf(60.0, speed) / period, 1.0)})
+		route.append(Vector2(float(xs[i]), y + 90.0))
+		route.append(Vector2(float(xs[i]), y - 90.0))
+	gen.drop_path(route, 60.0)
+	return h
+
+
+## Choice: a spiked divider; the risky lane has a saw and a rare, the safe lane only commons.
+func b_choice_lanes(gen, y0: float, _lvl: int) -> float:
+	var h := 700.0
+	var col_h := 500.0
+	var yc := y0 - 30.0 - col_h * 0.5
+	gen.add("spike_row", yc, {"rect": Rect2(334.0, -col_h * 0.5, 52.0, col_h), "sh": 22.0,
+		"edges": [{"dir": "left"}, {"dir": "right"}, {"dir": "down"}, {"dir": "up"}]})
+	var rx: float = gen.X(160.0)
+	gen.add("blade", yc, {"a": Vector2(rx, -170.0), "b": Vector2(rx, 170.0), "r": 34.0, "freq": gen.by_level(0.3, 0.5), "phase": gen.rf(0.0, 1.0), "spin": 10.0})
+	gen.drop_line(Vector2(gen.X(80.0), y0 - 60.0), Vector2(gen.X(80.0), y0 - col_h + 20.0), 5, true)
+	gen.drop(Vector2(gen.X(160.0), yc), true, "rare")
+	var sx: float = gen.X(560.0)
+	gen.drop_line(Vector2(sx, y0 - 40.0), Vector2(sx, y0 - col_h), 6)
+	gen.drop(Vector2(360, y0 - h + 40.0))
+	return h
+
+
+## Beat: two rows of short lasers fire in a chase (L->M->R, then R->M->L).
+func b_laser_beat(gen, y0: float, _lvl: int) -> float:
+	var h := 640.0
+	var len_ := 220.0
+	var period: float = gen.by_level(3.0, 2.3)
+	var on_t: float = gen.by_level(0.8, 1.0)
+	var ph: float = gen.rf(0.0, period)
+	var xs := [150.0, 360.0, 570.0]
+	for row in 2:
+		var yc := y0 - 150.0 - float(row) * 300.0
+		for i in 3:
+			var k := i if row == 0 else 2 - i
+			gen.add("laser", yc, {"a": Vector2(xs[i], len_ * 0.5), "b": Vector2(xs[i], -len_ * 0.5), "period": period, "on": on_t,
+				"phase": ph + period * float(k) / 3.0 + float(row) * period * 0.5})
+	gen.drop_path(PackedVector2Array([Vector2(255, y0 - 20.0), Vector2(465, y0 - 150.0), Vector2(255, y0 - 300.0),
+		Vector2(465, y0 - 450.0), Vector2(255, y0 - h + 30.0)]), 58.0)
+	return h
+
+
+## Hard: the wind pushes you toward spiked ledges on the far wall.
+func b_fan_spikes(gen, y0: float, _lvl: int) -> float:
+	var h := 620.0
+	var sd: String = gen.side("left")
+	var far_left := sd != "left"
+	gen.add("fan", y0 - 310.0, {"side": sd, "span": 300.0, "strength": gen.by_level(800.0, 1150.0), "reach": 660.0})
+	var reach: float = gen.by_level(190.0, 235.0)
+	for y in [y0 - 150.0, y0 - 470.0]:
+		var r := Rect2(-80.0, -26.0, reach + 80.0, 52.0) if far_left else Rect2(W - reach, -26.0, reach + 80.0, 52.0)
+		gen.add("spike_row", y, {"rect": r, "sh": 22.0, "edges": [{"dir": "right" if far_left else "left"}, {"dir": "down"}, {"dir": "up"}]})
+	var safe_x := 200.0 if sd == "left" else W - 200.0
+	gen.drop_line(Vector2(safe_x, y0 - 30.0), Vector2(safe_x, y0 - h + 30.0), 6)
+	return h
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Breathers (pure droplet art)
+# ---------------------------------------------------------------------------------------------------------------
+
+func b_breather_heart(gen, y0: float, _lvl: int) -> float:
+	var h := 440.0
+	var c := Vector2(gen.rf(310.0, 410.0), y0 - 220.0)
+	var n := 18 if gen.modifier != "rich" else 28
+	for i in n:
+		var tt := TAU * float(i) / float(n)
+		var q := Vector2(16.0 * pow(sin(tt), 3), -(13.0 * cos(tt) - 5.0 * cos(2.0 * tt) - 2.0 * cos(3.0 * tt) - cos(4.0 * tt)))
+		gen.drop(c + q * 8.5)
+	if gen.chance(0.5):
+		gen.drop(c + Vector2(0, -10.0), false, "rare")
+	return h
+
+
+func b_breather_spiral(gen, y0: float, _lvl: int) -> float:
+	var h := 500.0
+	var c := Vector2(360.0, y0 - 250.0)
+	var dirs := 1.0 if gen.chance(0.5) else -1.0
+	var n := 11 if gen.modifier != "rich" else 18
+	for arm in 2:
+		for i in n:
+			var f := float(i) / float(n - 1)
+			var ang := float(arm) * PI + dirs * f * TAU * 0.85
+			gen.drop(c + Vector2(cos(ang), sin(ang)) * lerpf(30.0, 200.0, f))
+	gen.drop(c, false, "rare" if gen.chance(0.3) else "")
+	return h
+
+
+func b_breather_wave(gen, y0: float, _lvl: int) -> float:
+	var h := 560.0
+	var n := 10 if gen.modifier != "rich" else 16
+	var ph: float = gen.rf(0.0, TAU)
+	for strand in 2:
+		for i in n:
+			var f := float(i) / float(n - 1)
+			var x := 360.0 + sin(f * TAU * 1.2 + ph + float(strand) * PI) * 190.0
+			gen.drop(Vector2(x, y0 - 30.0 - f * (h - 60.0)), strand == 1)
+	return h
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Themed set-pieces
+# ---------------------------------------------------------------------------------------------------------------
+
+## Tier 1 "Jelly Factory": kick pad -> jelly conveyor walls -> goo vat.
+func b_jelly_factory(gen, y0: float, _lvl: int) -> float:
+	var h := 940.0
+	var sd: String = gen.side("left")
+	gen.add("bouncer", y0 - 120.0, {"side": sd, "len": 130.0, "tilt": 38.0, "power": 1400.0})
+	var gw: float = gen.by_level(230.0, 196.0)
+	gen.add("jelly_wall", y0 - 330.0, {"x0": gen.X(gw), "x1": gen.X(W + 60.0), "th": 60.0, "drops": 5, "rare": true})
+	gen.add("goo_puddle", y0 - 540.0, {"x": gen.X(470.0), "w": 260.0, "h": 120.0})
+	gen.add("jelly_wall", y0 - 760.0, {"x0": gen.X(-60.0), "x1": gen.X(W - gw), "th": 60.0, "drops": 5, "rare": false})
+	gen.drop_path(PackedVector2Array([Vector2(gen.X(gw * 0.5), y0 - 230.0), Vector2(gen.X(gw * 0.5), y0 - 420.0),
+		Vector2(gen.X(250.0), y0 - 560.0), Vector2(gen.X(W - gw * 0.5), y0 - 680.0), Vector2(gen.X(W - gw * 0.5), y0 - h + 30.0)]), 60.0)
+	gen.drop(Vector2(gen.X(470.0), y0 - 540.0), true)
+	return h
+
+
+## Tier 2 "Storm Front": a curtain of goo rain, then a gale.
+func b_storm_front(gen, y0: float, _lvl: int) -> float:
+	var span := 500.0
+	var lanes := [gen.X(140.0), gen.X(390.0), gen.X(640.0)]
+	gen.add("rain", y0 - 30.0 - span * 0.5 - 40.0, {"lanes": lanes, "span": span, "period": gen.by_level(2.4, 1.9),
+		"fall": gen.by_level(460.0, 560.0), "r": 17.0, "phase": gen.rf(0.0, 1.0), "stagger": 0.5})
+	gen.drop_line(Vector2(gen.X(265.0), y0 - 50.0), Vector2(gen.X(265.0), y0 - span), 4)
+	gen.drop_line(Vector2(gen.X(515.0), y0 - 80.0), Vector2(gen.X(515.0), y0 - span), 3, true)
+	var sd: String = gen.side("right")
+	gen.add("fan", y0 - 760.0, {"side": sd, "span": 240.0, "strength": gen.by_level(900.0, 1200.0), "reach": 660.0})
+	var fx := 160.0 if sd == "right" else W - 160.0
+	gen.drop_line(Vector2(fx, y0 - 660.0), Vector2(fx, y0 - 870.0), 4)
+	return 900.0
+
+
+## Tier 2 "Chomp Canyon": spiked canyon walls and chompers taking turns.
+func b_chomp_canyon(gen, y0: float, _lvl: int) -> float:
+	var h := 900.0
+	var lr := 130.0
+	for y in [y0 - 90.0, y0 - 810.0]:
+		gen.add("spike_row", y, {"rect": Rect2(-80.0, -24.0, lr + 80.0, 48.0), "sh": 20.0, "edges": [{"dir": "right"}, {"dir": "down"}, {"dir": "up"}]})
+		gen.add("spike_row", y, {"rect": Rect2(W - lr, -24.0, lr + 80.0, 48.0), "sh": 20.0, "edges": [{"dir": "left"}, {"dir": "down"}, {"dir": "up"}]})
+	var period: float = gen.by_level(2.6, 2.1)
+	var ph0: float = gen.rf(0.0, 1.0)
+	var route := PackedVector2Array([Vector2(360, y0 - 20.0), Vector2(360, y0 - 150.0)])
+	for i in 3:
+		var y2 := y0 - 270.0 - float(i) * 190.0
+		var sd: String = gen.side("left" if i % 2 == 0 else "right")
+		gen.add("chomper", y2, {"side": sd, "reach": gen.by_level(210.0, 250.0), "r": 42.0, "period": period, "phase": fposmod(ph0 + float(i) * 0.5, 1.0)})
+		route.append(Vector2(560.0 if sd == "left" else 160.0, y2))
+	route.append(Vector2(360, y0 - h + 20.0))
+	gen.drop_path(route, 60.0, true)
+	return h
+
+
+## Tier 3 "Laser Disco": chasing laser columns, then a spinning ring with the prize inside.
+func b_laser_disco(gen, y0: float, _lvl: int) -> float:
+	var h := 860.0
+	var len_ := 300.0
+	var period: float = gen.by_level(2.8, 2.2)
+	var ph: float = gen.rf(0.0, period)
+	var xs := [150.0, 360.0, 570.0]
+	for i in 3:
+		gen.add("laser", y0 - 190.0, {"a": Vector2(xs[i], len_ * 0.5), "b": Vector2(xs[i], -len_ * 0.5), "period": period,
+			"on": gen.by_level(0.9, 1.1), "phase": ph + period * float(i) / 3.0})
+	gen.drop_line(Vector2(255, y0 - 60.0), Vector2(255, y0 - 320.0), 3)
+	gen.drop_line(Vector2(465, y0 - 60.0), Vector2(465, y0 - 320.0), 3, true)
+	var c := Vector2(360.0, y0 - 620.0)
+	gen.add("ring_gate", c.y, {"cx": c.x, "R": 145.0, "th": 20.0, "gap": gen.by_level(1.4, 1.15), "speed": gen.by_level(1.0, 1.4), "phase": gen.rf(0.0, TAU)})
+	gen.drop(c, true, "rare")
+	gen.drop_line(Vector2(gen.X(90.0), y0 - 460.0), Vector2(gen.X(90.0), y0 - h + 30.0), 5)
+	return h
+
+
+## Tier 3 "Doom Spiral": rings and vertical saw rails, alternating sides.
+func b_doom_spiral(gen, y0: float, _lvl: int) -> float:
+	var h := 860.0
+	var a := Vector2(gen.X(470.0), y0 - 210.0)
+	var b := Vector2(gen.X(250.0), y0 - 620.0)
+	gen.add("ring_gate", a.y, {"cx": a.x, "R": 140.0, "th": 20.0, "gap": 1.25, "speed": gen.by_level(1.1, 1.5), "phase": gen.rf(0.0, TAU)})
+	gen.add("ring_gate", b.y, {"cx": b.x, "R": 140.0, "th": 20.0, "gap": 1.25, "speed": -gen.by_level(1.1, 1.5), "phase": gen.rf(0.0, TAU)})
+	gen.add("blade", a.y, {"a": Vector2(gen.X(95.0), -120.0), "b": Vector2(gen.X(95.0), 120.0), "r": 32.0, "freq": gen.by_level(0.35, 0.55), "phase": gen.rf(0.0, 1.0), "spin": 10.0})
+	gen.add("blade", b.y, {"a": Vector2(gen.X(625.0), -120.0), "b": Vector2(gen.X(625.0), 120.0), "r": 32.0, "freq": gen.by_level(0.35, 0.55), "phase": gen.rf(0.0, 1.0), "spin": -10.0})
+	gen.drop(a, true, "rare")
+	gen.drop(b, true)
+	gen.drop_path(PackedVector2Array([Vector2(gen.X(230.0), y0 - 30.0), Vector2(gen.X(230.0), y0 - 330.0),
+		Vector2(360.0, y0 - 420.0), Vector2(gen.X(510.0), y0 - 520.0), Vector2(gen.X(510.0), y0 - h + 30.0)]), 60.0)
+	return h
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Event bands
+# ---------------------------------------------------------------------------------------------------------------
+
+## Gauntlet finale: a jelly "chest" stuffed with rares (dash it open) inside a halo of rare droplets.
+func b_reward_chest(gen, y0: float, _lvl: int) -> float:
+	var h := 460.0
+	var c := Vector2(360.0, y0 - 230.0)
+	gen.add("jelly_wall", c.y, {"x0": 250.0, "x1": 470.0, "th": 90.0, "drops": 8, "rare": true})
+	for i in 8:
+		var ang := TAU * float(i) / 8.0
+		gen.drop(c + Vector2(cos(ang) * 190.0, sin(ang) * 150.0), false, "rare" if i % 2 == 0 else "")
 	return h

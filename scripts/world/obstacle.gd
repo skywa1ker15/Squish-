@@ -40,6 +40,16 @@ func field_force(_p: Vector2) -> Vector2:
 	return Vector2.ZERO
 
 
+## Environmental reaction: the blob hit this obstacle at screen point p with strength s (~0..1.5). Default none.
+func bump(_p: Vector2, _s: float) -> void:
+	pass
+
+
+## Fever / dash smash at screen point p. Returns true if the obstacle broke (hazards, breakables). Default false.
+func smash(_p: Vector2) -> bool:
+	return false
+
+
 ## Local-space bounds used for culling.
 func get_local_bounds() -> Rect2:
 	return Rect2(0, -height * 0.5, Tuning.VIEW_W, height)

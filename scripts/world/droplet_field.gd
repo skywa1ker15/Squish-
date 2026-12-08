@@ -27,6 +27,7 @@ var _phase := PackedFloat32Array()
 var _state := PackedInt32Array()      ## 0 idle, 1 absorbing
 var _anim := PackedFloat32Array()
 var _vel := PackedVector2Array()      ## drift velocity (idle) / absorb start (absorbing)
+var _ex := PackedFloat32Array()       ## 0..1 "excitement": a blob is near (sway / ripple)
 var _blob: Array = []
 
 var _palette: Array[Color] = [Color("5ef2d0"), Color("ffe066"), Color("c792ff")]
@@ -35,13 +36,6 @@ var _rng := RandomNumberGenerator.new()
 var _time := 0.0
 var _view_local := Rect2(-100, -100000, 920, 200000)
 var _font: Font = null
-
-# cached unit shapes
-var _drop_pts := PackedVector2Array()
-var _drop_light := PackedFloat32Array()
-var _grad_cache: Dictionary = {}
-var _cur_center := Vector2.ZERO
-var _cur_scale := 1.0
 
 
 func _init() -> void:
@@ -52,8 +46,24 @@ func _init() -> void:
 	_state.resize(CAP)
 	_anim.resize(CAP)
 	_vel.resize(CAP)
+	_ex.resize(CAP)
 	_blob.resize(CAP)
-	_build_shapes()
+	_atlas()
+
+
+## Swap the palette for droplets spawned from now on (existing droplets keep their colour).
+func set_theme(theme_id: String) -> void:
+	var st: Dictionary = ThemeStyles.get_style(theme_id)
+	var arr: Variant = st.get("droplet_colors", [])
+	var pal: Array[Color] = []
+	if arr is Array:
+		for c in arr:
+			if c is Color:
+				pal.append(c)
+	if not pal.is_empty():
+		_palette = pal
+	var rc: Variant = st.get("rare_color", Color("ffd700"))
+	_rare = rc if rc is Color else Color("ffd700")
 
 
 func setup(theme_id: String, p_seed: int) -> void:
@@ -69,11 +79,11 @@ func setup(theme_id: String, p_seed: int) -> void:
 	var rc: Variant = st.get("rare_color", Color("ffd700"))
 	_rare = rc if rc is Color else Color("ffd700")
 	_rng.seed = p_seed ^ 0x5eed
-	_grad_cache.clear()
 	clear()
 
 
-func spawn(kind: String, local_pos: Vector2) -> void:
+## Spawn a droplet at a World-local position; optional initial drift velocity (local px/s, decays quickly).
+func spawn(kind: String, local_pos: Vector2, vel: Vector2 = Vector2.ZERO) -> void:
 	if _n >= CAP:
 		_remove(0)
 	var k := KINDS.find(kind)
@@ -95,7 +105,8 @@ func spawn(kind: String, local_pos: Vector2) -> void:
 	_phase[i] = _rng.randf() * TAU
 	_state[i] = 0
 	_anim[i] = 0.0
-	_vel[i] = Vector2.ZERO
+	_vel[i] = vel
+	_ex[i] = 0.0
 	_blob[i] = null
 
 
@@ -142,8 +153,11 @@ func _update_idle(i: int, sp: Vector2, dt: float, blobs: Array, inv: Transform2D
 	if best == null:
 		_vel[i] = _vel[i] * maxf(0.0, 1.0 - dt * 4.0)
 		_pos[i] += _vel[i] * dt
+		_ex[i] = maxf(0.0, _ex[i] - dt * 2.0)
 		return
 	var brad: float = best.radius
+	var ex_t := clampf(1.0 - (best_d - brad) / 220.0, 0.0, 1.0)
+	_ex[i] = move_toward(_ex[i], ex_t, dt * 3.0)
 	# collection: inside the blob outline (or close to its centre)
 	var pick: float = PICK_RADIUS[k]
 	var hit := best_d < brad * 0.92 + pick * 0.6
@@ -189,6 +203,7 @@ func _remove(i: int) -> void:
 		_state[i] = _state[last]
 		_anim[i] = _anim[last]
 		_vel[i] = _vel[last]
+		_ex[i] = _ex[last]
 		_blob[i] = _blob[last]
 	_blob[last] = null
 	_n = last
@@ -225,100 +240,176 @@ func clear() -> void:
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Drawing (all geometry cached; per-frame work is transforms + draw calls only)
+# Drawing: every droplet is a few textured quads from ONE procedurally generated atlas texture, so the whole
+# field renders as a single batch (one draw call), plus one more for the "x2" labels when multis are on screen.
+# The atlas is built once per process (CPU, analytic AA) and cached in user:// for the next launch.
 # ---------------------------------------------------------------------------------------------------------------
 
-var _body: Array = []          ## per kind (common, rare): teardrop polygon
-var _body_line: Array = []
-var _hl: Array = []
-var _star := PackedVector2Array()
-var _star_rim := PackedVector2Array()
-var _star_rim_line := PackedVector2Array()
-var _star_cols := PackedColorArray()
-var _star_hl := PackedVector2Array()
-var _heart := PackedVector2Array()
-var _heart_rim := PackedVector2Array()
-var _heart_rim_line := PackedVector2Array()
-var _heart_cols := PackedColorArray()
-var _heart_hl := PackedVector2Array()
-var _fan_cache: Dictionary = {}
-var _ray := PackedVector2Array()
-var _spark := PackedVector2Array()
+const CELL := 64
+const ATLAS_VER := 2
+enum { C_DROP, C_DROP_HL, C_GLOW, C_STAR, C_HEART, C_RAYS, C_SPARK, C_RING }
+## Unit extent of each cell (half-size, in droplet-radius units) and its centre offset.
+const DROP_EXT := 1.6
+const DROP_OFF := -0.475   ## unit-space y of the drop cell centre
+const STAR_EXT := 1.32
+const GLOW_EXT := 1.0
+
+static var _tex: Texture2D = null
 
 
-func _build_shapes() -> void:
-	# unit teardrop: circle bottom + tip at (0, -1.95)
+static func _atlas() -> Texture2D:
+	if _tex != null:
+		return _tex
+	var path := "user://droplet_atlas_v%d.png" % ATLAS_VER
+	var img: Image = null
+	if FileAccess.file_exists(path):
+		img = Image.load_from_file(path)
+		if img != null and (img.get_width() != CELL * 8 or img.get_height() != CELL):
+			img = null
+	if img == null:
+		img = _build_atlas()
+		img.save_png(path)
+	_tex = ImageTexture.create_from_image(img)
+	return _tex
+
+
+static func _src(cell: int) -> Rect2:
+	return Rect2(cell * CELL + 0.5, 0.5, CELL - 1.0, CELL - 1.0)
+
+
+static func _build_atlas() -> Image:
+	var img := Image.create(CELL * 8, CELL, false, Image.FORMAT_RGBA8)
+	img.fill(Color(0, 0, 0, 0))
+	# --- unit shapes
 	var th := acos(1.0 / 1.95)
-	var a_start := -PI * 0.5 + th
-	var a_end := -PI * 0.5 - th + TAU
-	_drop_pts = PackedVector2Array([Vector2(0, -1.95)])
-	for i in 23:
-		var ang := lerpf(a_start, a_end, float(i) / 22.0)
-		_drop_pts.append(Vector2(cos(ang), sin(ang)))
-	_drop_light.resize(_drop_pts.size())
-	for i in _drop_pts.size():
-		_drop_light[i] = clampf(_drop_pts[i].normalized().dot(Vector2(-0.55, -0.83)) * 0.5 + 0.5, 0.0, 1.0)
-	var hl_unit := PackedVector2Array()
-	for i in 14:
-		var a3 := TAU * float(i) / 14.0
-		hl_unit.append(Vector2(cos(a3) * 0.22, sin(a3) * 0.42).rotated(0.5) + Vector2(-0.38, -0.32))
-	_body.clear()
-	_body_line.clear()
-	_hl.clear()
-	for k in 2:
-		var r: float = RADIUS[k]
-		var cen := Vector2(0, r * 0.35)
-		var b := _scaled(_drop_pts, r, cen)
-		_body.append(b)
-		_body_line.append(_closed(b))
-		_hl.append(_scaled(hl_unit, r, cen))
-	# star (multi)
-	var star_unit := PackedVector2Array()
+	var drop := PackedVector2Array([Vector2(0, -1.95)])
+	for i in 31:
+		var ang := lerpf(-PI * 0.5 + th, -PI * 0.5 - th + TAU, float(i) / 30.0)
+		drop.append(Vector2(cos(ang), sin(ang)))
+	var drop_in := _inset(drop, 0.12)
+	var hl := PackedVector2Array()
+	for i in 16:
+		var a3 := TAU * float(i) / 16.0
+		hl.append(Vector2(cos(a3) * 0.22, sin(a3) * 0.42).rotated(0.5) + Vector2(-0.38, -0.32))
+	var star := PackedVector2Array()
 	for i in 10:
-		var ang2 := -PI * 0.5 + TAU * float(i) / 10.0
-		star_unit.append(Vector2(cos(ang2), sin(ang2)) * (1.0 if i % 2 == 0 else 0.48))
-	var rs: float = RADIUS[K_MULTI]
-	_star = _scaled(star_unit, rs)
-	_star_rim = _scaled(star_unit, rs * 1.18)
-	_star_rim_line = _closed(_star_rim)
-	_star_cols.resize(_star.size())
-	for j in _star.size():
-		_star_cols[j] = MULTI_A.lightened(0.25).lerp(MULTI_B, clampf(_star[j].y / (rs * 2.0) + 0.5, 0.0, 1.0))
-	_star_hl = _scaled(hl_unit, rs * 0.75, Vector2(-1, 1))
-	# heart
-	var heart_unit := PackedVector2Array()
-	for i in 40:
-		var tt := TAU * float(i) / 40.0
-		heart_unit.append(Vector2(16.0 * pow(sin(tt), 3), -(13.0 * cos(tt) - 5.0 * cos(2.0 * tt) - 2.0 * cos(3.0 * tt) - cos(4.0 * tt))) / 16.0)
-	var rh: float = RADIUS[K_HEART]
-	_heart = _scaled(heart_unit, rh)
-	_heart_rim = _scaled(heart_unit, rh * 1.16, Vector2(0, 0.5))
-	_heart_rim_line = _closed(_heart_rim)
-	_heart_cols.resize(_heart.size())
-	for j in _heart.size():
-		var w := clampf(_heart[j].normalized().dot(Vector2(-0.6, -0.8)) * 0.5 + 0.5, 0.0, 1.0)
-		_heart_cols[j] = HEART_C.darkened(0.25).lerp(HEART_C.lightened(0.35), w)
-	_heart_hl = _scaled(hl_unit, rh * 0.62, Vector2(-rh * 0.12, -rh * 0.05))
-	_ray = PackedVector2Array([Vector2(0, -0.28), Vector2(1, 0), Vector2(0, 0.28)])
-	_spark = PackedVector2Array()
-	for j in 8:
-		var ang3 := TAU * float(j) / 8.0
-		_spark.append(Vector2(cos(ang3), sin(ang3)) * (1.0 if j % 2 == 0 else 0.24))
+		var a2 := -PI * 0.5 + TAU * float(i) / 10.0
+		star.append(Vector2(cos(a2), sin(a2)) * (1.0 if i % 2 == 0 else 0.48))
+	var star_rim := PackedVector2Array()
+	for q in star:
+		star_rim.append(q * 1.18)
+	var star_in := _inset(star_rim, 0.07)
+	var star_hl := PackedVector2Array()
+	for q in hl:
+		star_hl.append(q * 0.75 + Vector2(-0.05, 0.05))
+	var heart := PackedVector2Array()
+	for i in 48:
+		var tt := TAU * float(i) / 48.0
+		heart.append(Vector2(16.0 * pow(sin(tt), 3), -(13.0 * cos(tt) - 5.0 * cos(2.0 * tt) - 2.0 * cos(3.0 * tt) - cos(4.0 * tt))) / 16.0)
+	var heart_rim := PackedVector2Array()
+	for q in heart:
+		heart_rim.append(q * 1.16 + Vector2(0, 0.03))
+	var heart_in := _inset(heart_rim, 0.07)
+	var heart_hl := PackedVector2Array()
+	for q in hl:
+		heart_hl.append(q * 0.62 + Vector2(-0.12, -0.05))
+	var ldir := Vector2(-0.55, -0.83)
+	var px := 1.0 / float(CELL)
+	for py in CELL:
+		for pxi in CELL:
+			var fx := (float(pxi) + 0.5) / float(CELL) * 2.0 - 1.0
+			var fy := (float(py) + 0.5) / float(CELL) * 2.0 - 1.0
+			# 0: drop body (greyscale, tinted at draw time) with a darker outline band
+			var u := Vector2(fx * DROP_EXT, fy * DROP_EXT + DROP_OFF)
+			var aa := px * 2.0 * DROP_EXT * 0.75
+			var cov := _cov(drop, u, aa)
+			if cov > 0.0:
+				var inner := _cov(drop_in, u, aa)
+				var w := clampf(u.normalized().dot(ldir) * 0.5 + 0.5, 0.0, 1.0)
+				var v := lerpf(0.84, 1.0, clampf(w * 1.6, 0.0, 1.0))
+				var lum := lerpf(0.5, v, inner)
+				img.set_pixel(pxi, py, Color(lum, lum, lum, cov * lerpf(0.9, 1.0, inner)))
+			# 1: drop highlight overlay (white, untinted)
+			var hc := _cov(hl, u, aa) * 0.8
+			var dot := clampf((0.13 - u.distance_to(Vector2(0.42, 0.3))) / aa + 0.5, 0.0, 1.0) * 0.55
+			var lit := clampf((u.normalized().dot(ldir) - 0.55) * 2.0, 0.0, 1.0) * _cov(drop_in, u, aa) * 0.35
+			var ha := maxf(maxf(hc, dot), lit)
+			if ha > 0.0:
+				img.set_pixel(CELL + pxi, py, Color(1, 1, 1, ha))
+			# 2: soft radial glow
+			var rr := Vector2(fx, fy).length()
+			if rr < 1.0:
+				var gk := (1.0 - rr)
+				img.set_pixel(CELL * 2 + pxi, py, Color(1, 1, 1, gk * gk))
+			# 3: star (multi), pre-coloured
+			var us := Vector2(fx, fy) * STAR_EXT
+			var aas := px * 2.0 * STAR_EXT * 0.75
+			var c_rim := _cov(star_rim, us, aas)
+			if c_rim > 0.0:
+				var c_in := _cov(star_in, us, aas)
+				var c_body := _cov(star, us, aas)
+				var g := clampf(us.y / 2.0 + 0.5, 0.0, 1.0)
+				var body := MULTI_A.lightened(0.25).lerp(MULTI_B, g)
+				var col := Color(MULTI_B.darkened(0.4)).lerp(Color(1, 1, 1), c_in).lerp(body, c_body)
+				var shl := _cov(star_hl, us, aas) * 0.45
+				col = col.lerp(Color(1, 1, 1), shl)
+				img.set_pixel(CELL * 3 + pxi, py, Color(col, c_rim))
+			# 4: heart, pre-coloured
+			var h_rim := _cov(heart_rim, us, aas)
+			if h_rim > 0.0:
+				var h_in := _cov(heart_in, us, aas)
+				var h_body := _cov(heart, us, aas)
+				var hw := clampf(us.normalized().dot(Vector2(-0.6, -0.8)) * 0.5 + 0.5, 0.0, 1.0)
+				var hbody := HEART_C.darkened(0.25).lerp(HEART_C.lightened(0.35), hw)
+				var hcol := Color(HEART_C.darkened(0.5)).lerp(Color(1, 1, 1), h_in).lerp(hbody, h_body)
+				hcol = hcol.lerp(Color(1, 1, 1), _cov(heart_hl, us, aas) * 0.7)
+				img.set_pixel(CELL * 4 + pxi, py, Color(hcol, h_rim))
+			# 5: 8 soft rays (rare)
+			if rr < 1.0 and rr > 0.05:
+				var ang4 := atan2(fy, fx)
+				var sector := fposmod(ang4, TAU / 8.0) - TAU / 16.0
+				var half := 0.2 * (1.0 - rr)
+				var ray := clampf((half - absf(sector * rr)) / (px * 2.0) + 0.5, 0.0, 1.0)
+				if ray > 0.0:
+					img.set_pixel(CELL * 5 + pxi, py, Color(1, 1, 1, ray * (1.0 - rr * 0.7)))
+			# 6: sparkle (4-point star + small diagonals)
+			var ax := absf(fx)
+			var ay := absf(fy)
+			var sp := maxf(1.0 - (ax * 5.0 + ay), 1.0 - (ay * 5.0 + ax))
+			var dx := (ax + ay) * 0.7071
+			var dy := absf(ax - ay) * 0.7071
+			sp = maxf(sp, 0.6 * (1.0 - (dy * 6.0 + dx * 1.6)))
+			if sp > 0.0:
+				img.set_pixel(CELL * 6 + pxi, py, Color(1, 1, 1, clampf(sp * 2.5, 0.0, 1.0)))
+			# 7: thin ring (ripple)
+			var ring := 1.0 - absf(rr - 0.86) / 0.08
+			if ring > 0.0:
+				img.set_pixel(CELL * 7 + pxi, py, Color(1, 1, 1, clampf(ring * 1.5, 0.0, 1.0)))
+	return img
 
 
-func _drop_colors(c: Color) -> PackedColorArray:
-	var key := c.to_rgba32()
-	if _grad_cache.has(key):
-		return _grad_cache[key]
-	var cols := PackedColorArray()
-	cols.resize(_drop_pts.size())
-	var lit := c.lightened(0.6)
-	var shade := c.darkened(0.14)
-	for i in _drop_pts.size():
-		var w := _drop_light[i]
-		cols[i] = shade.lerp(c, clampf(w * 1.6, 0.0, 1.0)).lerp(lit, clampf((w - 0.6) * 2.5, 0.0, 1.0))
-	_grad_cache[key] = cols
-	return cols
+static func _inset(poly: PackedVector2Array, d: float) -> PackedVector2Array:
+	var res: Array = Geometry2D.offset_polygon(poly, -d)
+	return res[0] if res.size() > 0 else poly
+
+
+## Approximate anti-aliased coverage of polygon at p (aa = one pixel in unit space): 1 inside, 0 outside,
+## linear ramp over a pixel across the edge (distance to the closest edge only near the boundary).
+static func _cov(poly: PackedVector2Array, p: Vector2, aa: float) -> float:
+	var inside := Geometry2D.is_point_in_polygon(p, poly)
+	var n := poly.size()
+	var best := INF
+	for j in n:
+		var a := poly[j]
+		var b := poly[(j + 1) % n]
+		# cheap reject by bounding box
+		if p.x < minf(a.x, b.x) - aa or p.x > maxf(a.x, b.x) + aa or p.y < minf(a.y, b.y) - aa or p.y > maxf(a.y, b.y) + aa:
+			continue
+		best = minf(best, p.distance_to(Geometry2D.get_closest_point_to_segment(p, a, b)))
+	if best == INF:
+		return 1.0 if inside else 0.0
+	var sd := -best if inside else best
+	return clampf(0.5 - sd / aa, 0.0, 1.0)
 
 
 func _get_font() -> Font:
@@ -334,9 +425,24 @@ func _get_font() -> Font:
 	return _font
 
 
+func _quad(cell: int, ext: float, off: Vector2, mod: Color) -> void:
+	draw_texture_rect_region(_tex, Rect2(off.x - ext, off.y - ext, ext * 2.0, ext * 2.0), _src(cell), mod)
+
+
+func _drop_quads(r: float, c: Color, alpha: float) -> void:
+	var off := Vector2(0, (DROP_OFF + 0.35) * r)
+	var e := DROP_EXT * r
+	_quad(C_DROP, e, off, Color(c, alpha))
+	_quad(C_DROP_HL, e, off, Color(1, 1, 1, alpha))
+
+
 func _draw() -> void:
+	if _n == 0:
+		return
+	var tex := _atlas()
 	var tm := _time
 	var inv := get_global_transform().affine_inverse()
+	var labels: Array = []
 	for i in _n:
 		var p := _pos[i]
 		if not _view_local.has_point(p):
@@ -344,6 +450,7 @@ func _draw() -> void:
 		var k := _kind[i]
 		var c := _col[i]
 		var ph := _phase[i]
+		var ex := _ex[i]
 		var center := p + Vector2(0, sin(tm * 2.6 + ph) * 3.0)
 		if _state[i] == 1:
 			var f := clampf(_anim[i] / ABSORB_TIME, 0.0, 1.0)
@@ -357,10 +464,19 @@ func _draw() -> void:
 			var to := target - start
 			var rot := to.angle() + PI * 0.5 if to.length_squared() > 1.0 else 0.0
 			draw_set_transform(center, rot, Vector2(lerpf(1.0, 0.35, f), lerpf(1.0, 2.1, f) * (1.0 - f * 0.4)))
-			_draw_kind(k, c, tm, ph, 1.0 - f * f, true)
+			var al := 1.0 - f * f
+			match k:
+				K_MULTI:
+					_quad(C_STAR, STAR_EXT * RADIUS[K_MULTI], Vector2.ZERO, Color(1, 1, 1, al))
+				K_HEART:
+					_quad(C_HEART, STAR_EXT * RADIUS[K_HEART], Vector2.ZERO, Color(1, 1, 1, al))
+				_:
+					_drop_quads(RADIUS[k], c, al)
 			continue
-		var rot2 := sin(tm * 1.7 + ph) * 0.12
+		# idle: bob + sway; a nearby blob makes it jiggle and send out ripples
+		var rot2 := sin(tm * 1.7 + ph) * 0.12 + sin(tm * 11.0 + ph) * 0.22 * ex
 		var sc := 1.0
+		var sq := 1.0 + 0.12 * ex * sin(tm * 14.0 + ph)
 		if k == K_HEART:
 			var beat := fposmod(tm * 1.4 + ph, 1.0)
 			sc = 1.0 + 0.12 * exp(-beat * 9.0) + (0.07 * exp(-(beat - 0.22) * 9.0) if beat > 0.22 else 0.0)
@@ -368,153 +484,56 @@ func _draw() -> void:
 		elif k == K_MULTI:
 			rot2 = tm * 0.9 + ph
 			sc = 1.0 + 0.06 * sin(tm * 5.0 + ph)
-		_cur_center = center
-		_cur_scale = sc
-		draw_set_transform(center, rot2, Vector2(sc, sc))
-		_draw_kind(k, c, tm, ph, 1.0, false)
-	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-
-
-func _draw_kind(k: int, c: Color, tm: float, ph: float, alpha: float, absorbing: bool) -> void:
-	match k:
-		K_RARE:
-			_draw_rare(c, tm, ph, alpha, absorbing)
-		K_MULTI:
-			_draw_multi(tm, ph, alpha, absorbing)
-		K_HEART:
-			_draw_heart(tm, ph, alpha, absorbing)
-		_:
-			_draw_drop(K_COMMON, c, tm, ph, alpha, absorbing)
-
-
-## Cached radial glow (triangle fan) keyed by kind + colour.
-func _fan(key: int, r: float, c_in: Color, c_out: Color) -> void:
-	var ck := key * 1000003 + c_in.to_rgba32()
-	var entry: Array = _fan_cache.get(ck, [])
-	if entry.is_empty():
-		var pts := PackedVector2Array([Vector2.ZERO])
-		var cols := PackedColorArray([c_in])
-		var idx := PackedInt32Array()
-		var n := 18
-		for j in n:
-			var ang := TAU * float(j) / float(n)
-			pts.append(Vector2(cos(ang), sin(ang)) * r)
-			cols.append(c_out)
-		for j in n:
-			idx.append_array(PackedInt32Array([0, 1 + j, 1 + (j + 1) % n]))
-		entry = [pts, cols, idx]
-		if _fan_cache.size() > 64:
-			_fan_cache.clear()
-		_fan_cache[ck] = entry
-	RenderingServer.canvas_item_add_triangle_array(get_canvas_item(), entry[2], entry[0], entry[1])
-
-
-func _scaled(src: PackedVector2Array, s: float, off: Vector2 = Vector2.ZERO) -> PackedVector2Array:
-	var out := src.duplicate()
-	for j in out.size():
-		out[j] = out[j] * s + off
-	return out
-
-
-func _draw_drop(k: int, c: Color, tm: float, ph: float, alpha: float, absorbing: bool) -> void:
-	var r: float = RADIUS[k]
-	var cen := Vector2(0, r * 0.35)
-	if not absorbing and k == K_COMMON:
-		_fan(10 + k, r * 2.3, Color(c, 0.33), Color(c, 0.0))
-	var cols := _drop_colors(c)
-	if alpha < 0.999:
-		cols = cols.duplicate()
-		for j in cols.size():
-			cols[j].a *= alpha
-	draw_polygon(_body[k], cols)
-	draw_polyline(_body_line[k], Color(c.darkened(0.45), 0.85 * alpha), 1.6, true)
-	draw_colored_polygon(_hl[k], Color(1, 1, 1, 0.78 * alpha))
-	draw_circle(cen + Vector2(r * 0.42, r * 0.3), r * 0.12, Color(1, 1, 1, 0.55 * alpha))
-	if not absorbing:
-		var g := sin(tm * 1.3 + ph * 2.0)
-		if g > 0.9:
-			var s := (g - 0.9) * 10.0
-			_sparkle(cen + Vector2(r * 0.65, -r * 1.25), r * 0.75 * s, Color(1, 1, 1, alpha * s), tm * 2.0)
-
-
-func _draw_rare(c: Color, tm: float, ph: float, alpha: float, absorbing: bool) -> void:
-	var r: float = RADIUS[K_RARE]
-	if not absorbing:
-		_fan(20, r * 3.0, Color(c.lightened(0.2), 0.5), Color(c, 0.0))
-		var rc := Color(c.lightened(0.45), 0.5)
-		for j in 8:
-			var ang := tm * 0.8 + TAU * float(j) / 8.0
-			var L := r * (2.5 + 0.6 * sin(tm * 3.0 + j * 1.7))
-			draw_set_transform(_cur_center, ang, Vector2(L, r * 0.8))
-			draw_colored_polygon(_ray, rc)
-		draw_set_transform(_cur_center, sin(tm * 1.7 + ph) * 0.12, Vector2.ONE)
-	_draw_drop(K_RARE, c, tm, ph, alpha, true)
-	_sparkle(Vector2(r * 0.28, r * 0.62), r * 0.42, Color(1, 1, 1, 0.9 * alpha), tm * 1.5)
-	if not absorbing:
-		for j in 3:
-			var aa := -tm * 1.6 + TAU * float(j) / 3.0 + ph
-			var tw := 0.5 + 0.5 * sin(tm * 6.0 + j * 2.0)
-			_sparkle(Vector2(cos(aa), sin(aa) * 0.8) * r * 2.0, 4.0 + 3.0 * tw, Color(1, 1, 0.85, alpha * (0.5 + 0.5 * tw)), 0.0)
-
-
-func _draw_multi(tm: float, ph: float, alpha: float, absorbing: bool) -> void:
-	var r: float = RADIUS[K_MULTI]
-	if not absorbing:
-		_fan(30, r * 2.6, Color(MULTI_A, 0.5), Color(MULTI_B, 0.0))
-	draw_colored_polygon(_star_rim, Color(1, 1, 1, 0.92 * alpha))
-	if alpha < 0.999:
-		var cols := _star_cols.duplicate()
-		for j in cols.size():
-			cols[j].a *= alpha
-		draw_polygon(_star, cols)
-	else:
-		draw_polygon(_star, _star_cols)
-	draw_polyline(_star_rim_line, Color(MULTI_B.darkened(0.4), 0.8 * alpha), 1.5, true)
-	draw_colored_polygon(_star_hl, Color(1, 1, 1, 0.45 * alpha))
-	if not absorbing:
-		# text stays upright: drop the rotation for this part
-		draw_set_transform(_cur_center, 0.0, Vector2(_cur_scale, _cur_scale))
+		var r: float = RADIUS[k]
+		# glow + ripple (unrotated)
+		draw_set_transform(center, 0.0, Vector2.ONE)
+		match k:
+			K_COMMON:
+				_quad(C_GLOW, r * 2.3, Vector2(0, r * 0.1), Color(c, 0.33 + 0.25 * ex))
+			K_RARE:
+				_quad(C_GLOW, r * 3.0, Vector2.ZERO, Color(c.lightened(0.2), 0.5))
+			K_MULTI:
+				_quad(C_GLOW, r * 2.6, Vector2.ZERO, Color(MULTI_A, 0.5))
+			K_HEART:
+				_quad(C_GLOW, r * 2.5, Vector2.ZERO, Color(HEART_C, 0.45))
+		if ex > 0.25:
+			var rp := fposmod(tm * 1.6 + ph * 0.3, 1.0)
+			_quad(C_RING, r * (1.2 + 1.6 * rp), Vector2(0, r * 0.1), Color(c.lightened(0.4), (1.0 - rp) * 0.6 * ex))
+		if k == K_RARE:
+			draw_set_transform(center, tm * 0.8, Vector2.ONE)
+			_quad(C_RAYS, r * (2.8 + 0.3 * sin(tm * 3.0)), Vector2.ZERO, Color(c.lightened(0.45), 0.55))
+			draw_set_transform(center, -tm * 0.5 + 0.39, Vector2.ONE)
+			_quad(C_RAYS, r * (2.2 + 0.3 * sin(tm * 2.3 + 1.0)), Vector2.ZERO, Color(c.lightened(0.6), 0.35))
+		draw_set_transform(center, rot2, Vector2(sc / sq, sc * sq))
+		match k:
+			K_MULTI:
+				_quad(C_STAR, STAR_EXT * r, Vector2.ZERO, Color.WHITE)
+				labels.append(center)
+			K_HEART:
+				_quad(C_HEART, STAR_EXT * r, Vector2.ZERO, Color.WHITE)
+				_quad(C_SPARK, 5.0 + 2.0 * sin(tm * 5.0 + ph), Vector2(r * 0.7, -r * 0.8), Color(1, 1, 1, 0.85))
+			K_RARE:
+				_drop_quads(r, c, 1.0)
+				_quad(C_SPARK, r * 0.45, Vector2(r * 0.28, r * 0.62), Color(1, 1, 1, 0.9))
+				for j in 3:
+					var aa := -tm * 1.6 + TAU * float(j) / 3.0 + ph
+					var tw := 0.5 + 0.5 * sin(tm * 6.0 + j * 2.0)
+					_quad(C_SPARK, 4.0 + 3.0 * tw, Vector2(cos(aa), sin(aa) * 0.8) * r * 2.0, Color(1, 1, 0.85, 0.5 + 0.5 * tw))
+			_:
+				_drop_quads(r, c, 1.0)
+				var g := sin(tm * 1.3 + ph * 2.0)
+				if g > 0.9:
+					var s := (g - 0.9) * 10.0
+					_quad(C_SPARK, r * 0.75 * s, Vector2(r * 0.65, -r * 0.9), Color(1, 1, 1, s))
+	# labels last (font texture = one more batch)
+	if not labels.is_empty():
 		var font := _get_font()
 		var fs := 18
-		var txt := "x2"
-		var tw := font.get_string_size(txt, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x
-		var pos := Vector2(-tw * 0.5, fs * 0.36)
-		draw_string_outline(font, pos, txt, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, 5, Color(MULTI_B.darkened(0.45), alpha))
-		draw_string(font, pos, txt, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, Color(1, 1, 1, alpha))
-
-
-func _draw_heart(tm: float, ph: float, alpha: float, absorbing: bool) -> void:
-	var r: float = RADIUS[K_HEART]
-	if not absorbing:
-		_fan(40, r * 2.5, Color(HEART_C, 0.45), Color(HEART_C, 0.0))
-	draw_colored_polygon(_heart_rim, Color(1, 1, 1, 0.95 * alpha))
-	if alpha < 0.999:
-		var cols := _heart_cols.duplicate()
-		for j in cols.size():
-			cols[j].a *= alpha
-		draw_polygon(_heart, cols)
-	else:
-		draw_polygon(_heart, _heart_cols)
-	draw_polyline(_heart_rim_line, Color(HEART_C.darkened(0.5), 0.7 * alpha), 1.5, true)
-	draw_colored_polygon(_heart_hl, Color(1, 1, 1, 0.7 * alpha))
-	if not absorbing:
-		_sparkle(Vector2(r * 0.7, -r * 0.8), 4.0 + 2.0 * sin(tm * 5.0 + ph), Color(1, 1, 1, 0.85 * alpha), 0.0)
-
-
-func _sparkle(c: Vector2, s: float, col: Color, rot: float) -> void:
-	if s <= 0.3:
-		return
-	var pts := PackedVector2Array()
-	pts.resize(8)
-	var cr := cos(rot)
-	var sr := sin(rot)
-	for j in 8:
-		var v := _spark[j] * s
-		pts[j] = c + Vector2(v.x * cr - v.y * sr, v.x * sr + v.y * cr)
-	draw_colored_polygon(pts, col)
-
-
-func _closed(pts: PackedVector2Array) -> PackedVector2Array:
-	var o := pts.duplicate()
-	o.append(pts[0])
-	return o
+		var tw2 := font.get_string_size("x2", HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x
+		var ol := Color(MULTI_B.darkened(0.45))
+		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+		for lc in labels:
+			draw_string_outline(font, (lc as Vector2) + Vector2(-tw2 * 0.5, fs * 0.36), "x2", HORIZONTAL_ALIGNMENT_LEFT, -1, fs, 5, ol)
+		for lc in labels:
+			draw_string(font, (lc as Vector2) + Vector2(-tw2 * 0.5, fs * 0.36), "x2", HORIZONTAL_ALIGNMENT_LEFT, -1, fs, Color.WHITE)
+	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)

@@ -5,13 +5,17 @@ extends SceneTree
 ## speed with t-step 0.1 s; at every sampled screen row the union of solid+hazard shapes must leave a free
 ## horizontal interval >= MIN_GAP (>= SQUEEZE_GAP on rows of "squeeze" bands); no pattern repeats within 3;
 ## never two hard patterns in a row; no NaN.  3. Droplet field: collection emits exactly once, magnet drift,
-## hearts only while hp_missing.
+## hearts only while hp_missing.  4. Events: every run starts one world event (droplet_rain / rush at 1.35x speed /
+## gauntlet / chaser) after the grace period; rows stay fair (the screen-anchored chaser is excluded from the row
+## check but must stay within 260 px of the screen bottom); gauntlet/chaser end by themselves.
 
 const Patterns := preload("res://scripts/world/patterns.gd")
 const ROW_STEP := 12.0
 const DT := 0.1
 const SCREENS := 6.0
 const MODS := ["none", "none", "rich", "bouncy", "magnet_storm", "split_frenzy", "none"]
+const EVENTS := ["droplet_rain", "rush", "gauntlet", "chaser"]
+const EVENT_AT := 8.0
 
 var fails := 0
 var rows: Array = []
@@ -112,9 +116,24 @@ func _run(sd: int, lvl: int, idx: int) -> void:
 		for i in nrows:
 			rows[i] = []
 		row_sq.resize(nrows)
-	var ctx := "seed=%d lvl=%d theme=%s mod=%s" % [sd, lvl, theme, mod]
+	var ev: String = EVENTS[(idx + lvl * 3) % EVENTS.size()]
+	var ctx := "seed=%d lvl=%d theme=%s mod=%s ev=%s" % [sd, lvl, theme, mod, ev]
+	var ev_dur := -1.0
+	var ev_end := -1.0
+	var base_speed := speed
 	while scroll < SCREENS * view.size.y:
 		time += DT
+		if ev_dur < 0.0 and time >= EVENT_AT:
+			ev_dur = float(gen.start_event(ev))
+			if ev_dur <= 0.0:
+				_fail("%s: start_event returned %.1f" % [ctx, ev_dur])
+			if ev == "chaser" and gen.get_chaser() == null:
+				_fail("%s: chaser event exposes no chaser node" % ctx)
+		if ev_dur > 0.0 and ev_end < 0.0 and gen.current_event == "":
+			ev_end = time
+		if ev_dur > 0.0 and ev_end < 0.0 and time > EVENT_AT + ev_dur + 1.0 and ev != "gauntlet":
+			gen.end_event()           # the game ends timed events
+		speed = base_speed * (1.35 if gen.current_event == "rush" else 1.0)
 		scroll += speed * DT
 		gen.position.y = scroll
 		var u0 := Time.get_ticks_usec()
@@ -128,6 +147,10 @@ func _run(sd: int, lvl: int, idx: int) -> void:
 		check_usec += Time.get_ticks_usec() - u1
 		if fails > 40:
 			break
+	if ev == "gauntlet" and ev_dur > 0.0 and ev_end < 0.0 and time > EVENT_AT + ev_dur + 6.0:
+		_fail("%s: gauntlet did not finish (expected %.1f s, ran %.1f s)" % [ctx, ev_dur, time - EVENT_AT])
+	if ev == "chaser" and ev_end < 0.0 and time > EVENT_AT + ev_dur + 4.0:
+		_fail("%s: chaser event never cleared" % ctx)
 	# pattern order rules
 	for i in order.size():
 		for j in range(maxi(0, i - 3), i):
@@ -150,6 +173,10 @@ func _check_rows(cw: CollisionWorld, view: Rect2, ctx: String, time: float) -> v
 		for e in lst:
 			var s: Dictionary = e.shape
 			var r: Rect2 = e.rect
+			if e.obstacle != null and e.obstacle.kind == "chaser":
+				if r.position.y < view.end.y - 260.0:
+					_fail("%s: chaser top %.0f too high" % [ctx, r.position.y])
+				continue
 			if not (is_finite(r.position.x) and is_finite(r.position.y) and is_finite(r.size.x) and is_finite(r.size.y)):
 				_fail("%s: NaN/INF shape from %s" % [ctx, e.obstacle.kind if e.obstacle else "?"])
 				continue
@@ -269,8 +296,9 @@ func _test_kinds() -> void:
 		"block": {}, "wall_gap": {}, "squeeze_gate": {"gw": 80.0}, "tunnel": {"len": 400.0, "w": 180.0, "centers": [300.0, 340.0, 380.0]},
 		"spinner": {}, "blade": {"a": Vector2(120, 0), "b": Vector2(600, 0)}, "mover": {}, "crusher": {}, "pulse_gap": {},
 		"bouncer": {}, "magnet": {}, "laser": {}, "safe_bubble": {}, "spike_row": {},
+		"jelly_wall": {"x0": -60.0, "x1": 420.0}, "chomper": {}, "ring_gate": {}, "fan": {}, "goo_puddle": {}, "rain": {}, "chaser": {},
 	}
-	var hazards := ["spinner", "blade", "crusher", "magnet", "laser", "spike_row"]
+	var hazards := ["spinner", "blade", "crusher", "magnet", "laser", "spike_row", "chomper", "ring_gate", "rain", "chaser"]
 	for kind in LevelGenerator.KIND_SCRIPTS:
 		var o: Node2D = (LevelGenerator.KIND_SCRIPTS[kind] as GDScript).new()
 		holder.add_child(o)
@@ -316,6 +344,46 @@ func _test_kinds() -> void:
 			_fail("%s registered nothing" % kind)
 		if hazards.has(kind) and kind != "magnet" and not any_haz:
 			_fail("%s never registered a hazard" % kind)
+	# smash(): hazards and breakables break (no collisions afterwards), plain solids refuse
+	for kind in ["jelly_wall", "spinner", "chomper", "block"]:
+		var so: Node2D = (LevelGenerator.KIND_SCRIPTS[kind] as GDScript).new()
+		holder.add_child(so)
+		so.prepare(kind, 3, "test", "")
+		so.setup(defaults.get(kind, {}), st, 4.0)
+		so.tick(0.5)
+		var broke: bool = so.smash(so.to_global(Vector2(200, 0)))
+		if broke != (kind != "block"):
+			_fail("%s smash() returned %s" % [kind, broke])
+		so.bump(so.to_global(Vector2(200, 0)), 1.0)
+		for k in 12:
+			so.tick(0.1)
+		var cw2 := CollisionWorld.new()
+		so.register(cw2)
+		if broke and cw2.solids.size() + cw2.hazards.size() > 0:
+			_fail("%s still collides after smash" % kind)
+	# chaser: retreat() sinks it and it reports done
+	var ch: Node2D = (LevelGenerator.KIND_SCRIPTS["chaser"] as GDScript).new()
+	holder.add_child(ch)
+	ch.prepare("chaser", 1, "test", "")
+	ch.setup({}, st, 5.0)
+	ch.anchor(1280.0)
+	for k in 40:
+		ch.tick(0.1)
+	if ch.top_y() > -150.0:
+		_fail("chaser did not rise (top %.0f)" % ch.top_y())
+	ch.retreat()
+	for k in 15:
+		ch.tick(0.1)
+	if not ch.is_done():
+		_fail("chaser not done after retreat()")
+	# slot APIs are screen-space
+	var sg: Node2D = (LevelGenerator.KIND_SCRIPTS["squeeze_gate"] as GDScript).new()
+	holder.add_child(sg)
+	sg.prepare("squeeze_gate", 1, "test", "")
+	sg.setup({"gx": 300.0, "gw": 80.0}, st, 3.0)
+	var yr: Vector2 = sg.slot_y_range()
+	if absf(sg.get_slot_center_x() - 300.0) > 0.5 or yr.x > 600.0 or yr.y < 600.0 or yr.x >= yr.y:
+		_fail("squeeze_gate slot API not in screen space: x=%.1f y=%s" % [sg.get_slot_center_x(), str(yr)])
 	# crusher: the warning state immediately precedes closing
 	var cr: Node2D = (LevelGenerator.KIND_SCRIPTS["crusher"] as GDScript).new()
 	holder.add_child(cr)

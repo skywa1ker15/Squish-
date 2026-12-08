@@ -1,6 +1,7 @@
 extends "res://scripts/world/obstacles/obstacle_base.gd"
 ## Rotating hazard bar(s) around a solid hub. params: cx, L (arm length from hub centre), arms (2..4),
 ## hw (bar half thickness), speed (rad/s, signed), phase, hub_r.
+## Art: the arms (+ motion-blur sweep + glow) are ONE cached mesh on a part rotated by its transform.
 
 var cx := 360.0
 var L := 150.0
@@ -10,6 +11,7 @@ var speed := 1.6
 var phase := 0.0
 var hub_r := 24.0
 var hub_skin: Dictionary = {}
+var arm_part: Node2D
 
 
 func _build() -> void:
@@ -23,46 +25,60 @@ func _build() -> void:
 	phase = params.get("phase", 0.0)
 	hub_r = params.get("hub_r", 24.0)
 	height = (L + hw * 1.6) * 2.0 + 20.0
+	pivot = Vector2(cx, 0)
+	squish_axes = Vector2(1, 1)
+	breathe = 0.008
 	hub_skin = Art.build_solid(Art.circle_pts(Vector2.ZERO, hub_r, 26), style, rseed, {"deco": false, "bevel": 5.0})
+	if arm_part == null:
+		arm_part = make_part(true)
+	var sgn := signf(speed)
+	(arm_part as Part).mesh = Art.cached(["spin_arms", Art.sid(style), Art.hazard(style), Art.warning(style), L, arms, hw, hub_r, sgn, Tuning.quality],
+		func(m: RefCounted) -> void: _build_arms(m, sgn))
+	arm_part.position = Vector2(cx, 0)
+	arm_part.queue_redraw()
+	var m := Art.buf()
+	Art.add_skin(m, hub_skin, Vector2(cx, 0))
+	var c := Vector2(cx, 0)
+	m.circle(c, hub_r * 0.36, Art.solid_dark(style).darkened(0.2), 14)
+	m.circle(c, hub_r * 0.22, Art.solid_light(style).lightened(0.3), 12)
+	set_mesh(m)
+	_animate(0.0)
+
+
+func _build_arms(m: RefCounted, sgn: float) -> void:
+	var gc := Art.hglow(style)
+	for i in arms:
+		var aa := TAU * float(i) / float(arms)
+		var xf := Transform2D(aa, Vector2.ZERO)
+		if Tuning.quality >= 1:
+			m.set_fx(5.0, 0.0, Art.gflags(style))
+			m.set_xf(xf)
+			m.glow_seg(Vector2(hub_r, 0), Vector2(L, 0), hw * 3.2, Art.a(gc, 0.5), Art.a(gc, 0.0))
+			m.reset_fx()
+		# motion-blur sweep trailing behind the arm
+		m.clear_xf()
+		_sweep(m, aa, -sgn * clampf(absf(speed) * 0.22, 0.2, 0.55), Art.hglow(style))
+		m.set_xf(xf)
+		Art.hazard_bar(m, hub_r * 0.6, L, hw, style)
+		m.clear_xf()
 
 
 func angle_at(time: float) -> float:
 	return phase + speed * time
 
 
-func _draw() -> void:
+func _animate(_dt: float) -> void:
+	arm_part.rotation = angle_at(t)
+
+
+func _debris_points() -> PackedVector2Array:
+	var pts := PackedVector2Array()
 	var ang := angle_at(t)
-	var c := Vector2(cx, 0)
-	# motion-blur sweep behind each arm
-	var trail := Art.hglow(style)
 	for i in arms:
 		var aa := ang + TAU * float(i) / float(arms)
-		_sweep(c, aa, -signf(speed) * clampf(absf(speed) * 0.22, 0.2, 0.55), trail)
-	for i in arms:
-		var aa2 := ang + TAU * float(i) / float(arms)
-		draw_set_transform(c, aa2, Vector2.ONE)
-		Art.hazard_bar(self, hub_r * 0.6, L, hw, style, t)
-	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-	Art.draw_skin(self, hub_skin, "body", t, c)
-	# bolt
-	draw_circle(c, hub_r * 0.36, Art.solid_dark(style).darkened(0.2))
-	draw_circle(c, hub_r * 0.22, Art.solid_light(style).lightened(0.3))
-	draw_line(c + Vector2(-hub_r * 0.18, 0).rotated(ang), c + Vector2(hub_r * 0.18, 0).rotated(ang), Art.solid_dark(style), 2.5, true)
-
-
-func _draw_glow_back() -> void:
-	var ang := angle_at(t)
-	var k := 0.6 + 0.4 * sin(t * 5.0)
-	var gc := Art.hglow(style)
-	var c := Vector2(cx, 0)
-	for i in arms:
-		var aa := ang + TAU * float(i) / float(arms)
-		Art.glow_segment(glow_back, c + Vector2(hub_r, 0).rotated(aa), c + Vector2(L, 0).rotated(aa), hw * 3.2, Art.a(gc, 0.5 * k), Art.a(gc, 0.0))
-	Art.draw_skin(glow_back, hub_skin, "glow_back", t, c)
-
-
-func _draw_glow_front() -> void:
-	Art.draw_skin(glow_front, hub_skin, "glow_front", t, Vector2(cx, 0))
+		for k in 3:
+			pts.append(Vector2(cx, 0) + Vector2.from_angle(aa) * lerpf(hub_r, L, (float(k) + 0.5) / 3.0))
+	return pts
 
 
 func _on_register(cw: CollisionWorld) -> void:
@@ -77,21 +93,14 @@ func _on_register(cw: CollisionWorld) -> void:
 	cw.add_solid(Geo.circle(g(c), hub_r), self, solid_bounce, vel())
 
 
-func _sweep(c: Vector2, aa: float, span: float, col: Color) -> void:
+func _sweep(m: RefCounted, aa: float, span: float, col: Color) -> void:
 	var n := 8
-	var pts := PackedVector2Array()
-	var cols := PackedColorArray()
-	var idx := PackedInt32Array()
-	for k in n + 1:
-		var f := float(k) / float(n)
-		var a2 := aa + span * f
-		var d := Vector2(cos(a2), sin(a2))
-		var al := 0.3 * (1.0 - f) * (1.0 - f)
-		pts.append(c + d * hub_r)
-		cols.append(Art.a(col, al * 0.3))
-		pts.append(c + d * L)
-		cols.append(Art.a(col, al))
 	for k in n:
-		var b := k * 2
-		idx.append_array(PackedInt32Array([b, b + 1, b + 2, b + 2, b + 1, b + 3]))
-	RenderingServer.canvas_item_add_triangle_array(get_canvas_item(), idx, pts, cols)
+		var f0 := float(k) / float(n)
+		var f1 := float(k + 1) / float(n)
+		var d0 := Vector2.from_angle(aa + span * f0)
+		var d1 := Vector2.from_angle(aa + span * f1)
+		var al0 := 0.3 * (1.0 - f0) * (1.0 - f0)
+		var al1 := 0.3 * (1.0 - f1) * (1.0 - f1)
+		m.tri3(d0 * hub_r, d0 * L, d1 * hub_r, Art.a(col, al0 * 0.3), Art.a(col, al0), Art.a(col, al1 * 0.3))
+		m.tri3(d1 * hub_r, d0 * L, d1 * L, Art.a(col, al1 * 0.3), Art.a(col, al0), Art.a(col, al1))
