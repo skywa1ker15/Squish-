@@ -73,3 +73,28 @@ func bouncer_query(p: Vector2, radius: float) -> Dictionary:
 		if b.rect.grow(radius).has_point(p) and Geo.sdf(p, b.shape) < radius:
 			return b
 	return {}
+
+
+## Nearest hazard to any of pts (for near-miss detection). Returns {} if none within max_dist,
+## else {"dist": float (surface distance, >= 0), "obstacle": Object, "point": Vector2}.
+func hazard_nearest(pts: PackedVector2Array, max_dist: float) -> Dictionary:
+	var best := max_dist
+	var out := {}
+	for h in hazards:
+		var r: Rect2 = h.rect.grow(max_dist)
+		for p in pts:
+			if not r.has_point(p):
+				continue
+			var d := Geo.sdf(p, h.shape)
+			if d < best:
+				best = d
+				out = {"dist": maxf(d, 0.0), "obstacle": h.obstacle, "point": p}
+	return out
+
+
+## Obstacle owning the solid touched at p (within radius), or null. Used for environmental reactions (bump).
+func solid_at(p: Vector2, radius: float) -> Object:
+	for s in solids:
+		if s.rect.grow(radius).has_point(p) and Geo.sdf(p, s.shape) < radius:
+			return s.obstacle
+	return null

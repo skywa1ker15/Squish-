@@ -1,5 +1,9 @@
 class_name Tuning
 extends RefCounted
+
+## Runtime graphics quality: 0 = low, 1 = medium, 2 = high. Set by the game's auto-scaler / Settings
+## ("quality" setting: "auto" | "low" | "medium" | "high"). Every visual module scales particles/glows by it.
+static var quality := 2
 ## Shared gameplay tuning. Every module reads numbers from here so balance lives in one place.
 
 const VIEW_W := 720.0                 ## design width (height >= 1280, aspect "expand")
@@ -59,3 +63,16 @@ const SIDE_MARGIN := 0.0              ## playfield spans the full width
 const HITSTOP := 0.06
 const SLOWMO_SCALE := 0.35
 const SLOWMO_TIME := 0.45             ## real seconds
+
+# --- Overhaul: skill systems ---
+const NEAR_MISS_DIST := 26.0          ## surface distance to a hazard that counts as a near miss
+const NEAR_MISS_SCORE := 40
+const NEAR_MISS_COOLDOWN := 0.6       ## per obstacle
+const DASH_CHARGE_TIME := 0.35        ## squeeze held this long => release launches a dash
+const DASH_SPEED := 1500.0
+const DASH_TIME := 0.22
+const DASH_COOLDOWN := 1.0
+const FEVER_MAX := 100.0              ## fever meter filled by combos / near misses / perfects
+const FEVER_TIME := 6.0               ## fever: smash through hazards, x3 droplets, golden blob
+const ZONE_DISTANCE := 9000.0         ## px of scroll per zone (biome change mid-run)
+const EVENT_INTERVAL := 38.0          ## seconds between random run events (after the first zone)
