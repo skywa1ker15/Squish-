@@ -39,6 +39,32 @@ var death_cause := ""
 var next_score_milestone := Tuning.SCORE_MILESTONE
 var next_combo_milestone_idx := 0
 
+# --- overhaul: skill systems
+const STREAK_TIMES: Array[float] = [0.0, 20.0, 45.0, 80.0, 120.0]   ## clean seconds per streak tier
+const STREAK_MULTS: Array[float] = [1.0, 1.2, 1.5, 2.0, 2.5]
+const FEVER_PER_DROPLET := 1.6
+const FEVER_PER_NEAR_MISS := 10.0
+const FEVER_PER_PERFECT := 18.0
+const FEVER_PER_SMASH := 9.0
+const PERFECT_SCORE := 120
+const SMASH_SCORE := 60
+const CLUTCH_SCORE := 500
+
+var bonus_points := 0.0         ## near misses, perfects, smashes, streak/rush distance bonus, clutch
+var fever := 0.0                ## 0..Tuning.FEVER_MAX meter
+var fever_time := 0.0           ## > 0 while fever mode runs
+var score_boost := 1.0          ## event multiplier (rush = 2)
+var streak_time := 0.0          ## seconds of clean play (resets on hit)
+var near_misses := 0
+var dashes := 0
+var smashes := 0
+var perfects := 0
+var fevers := 0
+var zone := 0                   ## 0-based zone index reached
+var events := 0
+var clutches := 0
+var bonus_coins := 0
+
 
 func configure(p_mode: String, p_theme: String, p_modifier: String, p_seed: int) -> void:
 	mode = p_mode
@@ -52,7 +78,7 @@ func configure(p_mode: String, p_theme: String, p_modifier: String, p_seed: int)
 
 
 func score() -> int:
-	return int(floor(distance * Tuning.DISTANCE_SCORE_PER_PX + drop_points))
+	return int(floor(distance * Tuning.DISTANCE_SCORE_PER_PX + drop_points + bonus_points))
 
 
 func multiplier() -> float:
@@ -63,8 +89,95 @@ func multi_active() -> bool:
 	return multi_timer > 0.0
 
 
+func fever_active() -> bool:
+	return fever_time > 0.0
+
+
+## 0..4 clean-play tier.
+func streak_tier() -> int:
+	var t := 0
+	for i in STREAK_TIMES.size():
+		if streak_time >= STREAK_TIMES[i]:
+			t = i
+	return t
+
+
+func streak_mult() -> float:
+	return STREAK_MULTS[streak_tier()]
+
+
+## Multiplier applied to every bonus / droplet gain (streak x event boost).
+func gain_mult() -> float:
+	return streak_mult() * score_boost
+
+
+## Adds fever charge (ignored while fever runs). Returns true when the meter just became full.
+func add_fever(v: float) -> bool:
+	if fever_active() or v <= 0.0:
+		return false
+	var was_full := fever >= Tuning.FEVER_MAX
+	fever = minf(Tuning.FEVER_MAX, fever + v)
+	return fever >= Tuning.FEVER_MAX and not was_full
+
+
+func fever_ready() -> bool:
+	return not fever_active() and fever >= Tuning.FEVER_MAX
+
+
+func start_fever() -> void:
+	fever = Tuning.FEVER_MAX
+	fever_time = Tuning.FEVER_TIME
+	fevers += 1
+
+
+## Keeps a running combo from timing out (near misses / perfects / smashes).
+func keep_combo_alive() -> void:
+	if combo > 0:
+		combo_timer = maxf(combo_timer, Tuning.COMBO_WINDOW)
+
+
+func _bonus(base: float) -> int:
+	var pts := base * multiplier() * gain_mult()
+	bonus_points += pts
+	return int(round(pts))
+
+
+## Near miss: returns {"points": int, "fever_full": bool}
+func add_near_miss() -> Dictionary:
+	near_misses += 1
+	keep_combo_alive()
+	var pts := _bonus(float(Tuning.NEAR_MISS_SCORE))
+	return {"points": pts, "fever_full": add_fever(FEVER_PER_NEAR_MISS)}
+
+
+## Perfect squeeze (slot centre): +1 combo step, points, fever.
+func add_perfect() -> Dictionary:
+	perfects += 1
+	combo += 1
+	best_combo = maxi(best_combo, combo)
+	combo_timer = Tuning.COMBO_WINDOW
+	var pts := _bonus(float(PERFECT_SCORE))
+	return {"points": pts, "fever_full": add_fever(FEVER_PER_PERFECT)}
+
+
+## A dash / fever smash of an obstacle.
+func add_smash() -> Dictionary:
+	smashes += 1
+	keep_combo_alive()
+	var pts := _bonus(float(SMASH_SCORE))
+	return {"points": pts, "fever_full": add_fever(FEVER_PER_SMASH)}
+
+
+func add_clutch() -> int:
+	clutches += 1
+	var pts := float(CLUTCH_SCORE) * gain_mult()
+	bonus_points += pts
+	coins_f += 5.0
+	return int(round(pts))
+
+
 func coins_earned() -> int:
-	return int(floor(coins_f)) + score() / 250
+	return int(floor(coins_f)) + score() / 250 + bonus_coins
 
 
 func can_split() -> bool:
@@ -87,12 +200,14 @@ func combo_milestone_value(idx: int) -> int:
 ##          "healed": bool, "energy": float}
 func add_droplet(kind: String, split: bool) -> Dictionary:
 	var gain := 2.0 if multi_active() else 1.0
+	if fever_active():
+		gain = 3.0
 	var old_mult := multiplier()
 	combo += 2 if split else 1
 	best_combo = maxi(best_combo, combo)
 	combo_timer = Tuning.COMBO_WINDOW
 	var mult := multiplier()
-	var pts := float(Tuning.DROPLET_SCORE.get(kind, 10)) * mult * gain
+	var pts := float(Tuning.DROPLET_SCORE.get(kind, 10)) * mult * gain * gain_mult()
 	drop_points += pts
 	var e := float(Tuning.DROPLET_ENERGY.get(kind, 4.0)) * gain
 	energy = minf(Tuning.ENERGY_MAX, energy + e)
@@ -110,25 +225,42 @@ func add_droplet(kind: String, split: bool) -> Dictionary:
 			if hp < max_hp:
 				hp += 1
 				healed = true
+	var fever_full := add_fever(FEVER_PER_DROPLET * (1.5 if combo >= 10 else 1.0) * (2.0 if kind == "rare" else 1.0))
 	var milestone := 0
 	while combo >= combo_milestone_value(next_combo_milestone_idx):
 		milestone = combo_milestone_value(next_combo_milestone_idx)
 		next_combo_milestone_idx += 1
 	return {"points": int(round(pts)), "combo": combo, "mult": mult, "mult_up": mult > old_mult,
-		"milestone": milestone, "healed": healed, "energy": e}
+		"milestone": milestone, "healed": healed, "energy": e, "fever_full": fever_full}
 
 
 ## Advance timers. running = the run clock is ticking (not in the "ready" state / dying).
-## Returns {"combo_lost": int (combo value that just broke, 0 = none), "score_milestone": int (0 = none)}
+## Returns {"combo_lost": int (combo value that just broke, 0 = none), "score_milestone": int (0 = none),
+##          "fever_end": bool, "streak_up": int (new tier, 0 = none)}
 func tick(dt: float, scroll_speed: float, running: bool) -> Dictionary:
-	var out := {"combo_lost": 0, "score_milestone": 0}
+	var out := {"combo_lost": 0, "score_milestone": 0, "fever_end": false, "streak_up": 0}
 	invuln = maxf(0.0, invuln - dt)
 	multi_timer = maxf(0.0, multi_timer - dt)
 	if not running:
 		return out
+	if fever_time > 0.0:
+		fever_time -= dt
+		fever = Tuning.FEVER_MAX * clampf(fever_time / Tuning.FEVER_TIME, 0.0, 1.0)
+		if fever_time <= 0.0:
+			fever_time = 0.0
+			fever = 0.0
+			out.fever_end = true
 	time += dt
 	no_hit_time += dt
+	var tier0 := streak_tier()
+	streak_time += dt
+	var tier1 := streak_tier()
+	if tier1 > tier0:
+		out.streak_up = tier1
 	distance += scroll_speed * dt
+	var gm := gain_mult()
+	if gm > 1.0:
+		bonus_points += scroll_speed * dt * Tuning.DISTANCE_SCORE_PER_PX * (gm - 1.0)
 	if combo > 0:
 		combo_timer -= dt
 		if combo_timer <= 0.0:
@@ -156,6 +288,7 @@ func take_hit() -> bool:
 	hits += 1
 	invuln = Tuning.INVULN_TIME
 	no_hit_time = 0.0
+	streak_time = 0.0
 	break_combo()
 	return true
 
@@ -186,4 +319,6 @@ func to_run_dict() -> Dictionary:
 		"mode": mode, "score": score(), "time": time, "droplets": droplets, "rares": rares, "multis": multis,
 		"best_combo": best_combo, "splits": splits, "hits": hits, "distance": distance,
 		"coins": coins_earned(), "theme": theme, "death_cause": death_cause, "daily_objective_met": false,
+		"near_misses": near_misses, "dashes": dashes, "smashes": smashes, "perfects": perfects, "fevers": fevers,
+		"zones": zone + 1, "events": events, "clutches": clutches,
 	}

@@ -71,6 +71,86 @@ func _initialize() -> void:
 	g.time = 5.0 * Tuning.LEVEL_SECONDS
 	check(is_equal_approx(g.level(), 5.0), "level = time / LEVEL_SECONDS")
 
+	# ---------------------------------------------------------------- skill systems (overhaul)
+	var sk: RefCounted = RunState.new()
+	sk.configure("endless", "candy", "none", 3)
+	check(sk.score() == 0 and sk.fever == 0.0 and not sk.fever_active(), "skills: fresh run has no fever / bonus")
+	sk.add_droplet("common", false)
+	sk.add_droplet("common", false)
+	sk.combo_timer = 0.1
+	var nm: Dictionary = sk.add_near_miss()
+	check(nm.points == Tuning.NEAR_MISS_SCORE and sk.near_misses == 1, "near miss: +%d points (%d)" % [Tuning.NEAR_MISS_SCORE, nm.points])
+	check(is_equal_approx(sk.combo_timer, Tuning.COMBO_WINDOW) and sk.combo == 2, "near miss keeps the combo alive")
+	check(sk.fever > 0.0 and sk.score() >= Tuning.NEAR_MISS_SCORE + 20, "near miss feeds fever + score (%d)" % sk.score())
+	var pf: Dictionary = sk.add_perfect()
+	check(sk.perfects == 1 and sk.combo == 3 and pf.points > 0, "perfect squeeze: combo step + points")
+	var sm: Dictionary = sk.add_smash()
+	check(sk.smashes == 1 and sm.points > 0, "smash scores")
+	# fever fills, runs FEVER_TIME, triples droplets, then ends
+	sk.fever = Tuning.FEVER_MAX - 1.0
+	var became_full: bool = sk.add_fever(5.0)
+	check(became_full and sk.fever_ready(), "fever meter fills (just-full reported once)")
+	check(not sk.add_fever(5.0), "full meter doesn't re-report")
+	sk.start_fever()
+	check(sk.fever_active() and sk.fevers == 1, "fever starts")
+	var base_pts: float = 10.0 * sk.multiplier() * sk.gain_mult()
+	var dres: Dictionary = sk.add_droplet("common", false)
+	check(is_equal_approx(float(dres.points), round(base_pts * 3.0)) or absi(int(dres.points) - int(round(10.0 * sk.multiplier() * 3.0))) <= 1,
+		"fever triples droplet points (%d)" % dres.points)
+	check(not sk.add_fever(50.0), "no fever gain during fever")
+	var fe := false
+	for i in int(Tuning.FEVER_TIME * 10.0) + 2:
+		var e2: Dictionary = sk.tick(0.1, 0.0, true)
+		fe = fe or e2.fever_end
+	check(fe and not sk.fever_active() and sk.fever == 0.0, "fever ends after FEVER_TIME")
+	# streak tiers & clean-play multiplier
+	var st: RefCounted = RunState.new()
+	st.configure("endless", "candy", "none", 4)
+	var ups := []
+	for i in 1300:
+		var e3: Dictionary = st.tick(0.1, 200.0, true)
+		if e3.streak_up > 0:
+			ups.append(e3.streak_up)
+	check(ups == [1, 2, 3, 4], "streak tiers 1..4 over 130 s of clean play (%s)" % str(ups))
+	check(st.streak_mult() > 1.0 and st.bonus_points > 0.0, "streak multiplies distance score (bonus %.0f)" % st.bonus_points)
+	st.invuln = 0.0
+	st.take_hit()
+	check(st.streak_tier() == 0 and is_equal_approx(st.streak_mult(), 1.0), "hit resets the streak")
+	# rush boost doubles gains
+	st.score_boost = 2.0
+	check(is_equal_approx(st.gain_mult(), 2.0), "event score boost x2")
+	st.score_boost = 1.0
+	var cl: int = st.add_clutch()
+	check(cl == RunState.CLUTCH_SCORE and st.clutches == 1, "clutch bonus")
+	st.bonus_coins = 10
+	check(st.coins_earned() >= 10, "zone / event bonus coins count")
+	var rd2: Dictionary = st.to_run_dict()
+	for key in ["near_misses", "dashes", "smashes", "perfects", "fevers", "zones", "events"]:
+		check(rd2.has(key), "run dict has v1.1 key " + key)
+	check(int(rd2.zones) == 1, "zones = highest zone number (1 = first)")
+
+	# ---------------------------------------------------------------- batching pen
+	var Pen: GDScript = load("res://scripts/game/hud_pen.gd")
+	var Art: GDScript = load("res://scripts/game/game_art.gd")
+	var ci := Node2D.new()
+	root.add_child(ci)
+	var pen: RefCounted = Pen.new()
+	var drawn := [0]
+	ci.draw.connect(func() -> void:
+		pen.begin(ci)
+		Art.glossy_disc(pen, Vector2(100, 100), 40.0, Color.RED)
+		Art.glossy_rrect(pen, Rect2(10, 10, 200, 60), 30.0, Color.BLUE)
+		Art.icon(pen, "heart", Vector2(50, 50), 30.0, Color.WHITE)
+		Art.text(pen, Vector2(60, 60), "12,345", 40, Color.WHITE, 6)
+		Art.glossy_disc(pen, Vector2(200, 100), 40.0, Color.GREEN)
+		pen.end()
+		drawn[0] = pen.draw_calls)
+	ci.queue_redraw()
+	await process_frame
+	await process_frame
+	check(drawn[0] == 2, "pen batches ~20 shapes into 1 draw per run between texts (%d)" % drawn[0])
+	ci.queue_free()
+
 	# ---------------------------------------------------------------- input
 	var IC: GDScript = load("res://scripts/game/input_controller.gd")
 	var inp: Node = IC.new()

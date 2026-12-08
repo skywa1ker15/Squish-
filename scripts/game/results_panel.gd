@@ -5,6 +5,7 @@ extends CanvasLayer
 
 const Art := preload("res://scripts/game/game_art.gd")
 const JellyButton := preload("res://scripts/game/jelly_button.gd")
+const Pen := preload("res://scripts/game/hud_pen.gd")
 
 signal play_again_pressed
 signal home_pressed
@@ -15,8 +16,12 @@ const T_SCORE_LEN := 1.1
 const T_BEST := 1.75
 const T_STATS := 1.95
 const STAT_GAP := 0.28
-const T_ROWS := 3.2
+const T_ROWS := 3.2                  ## reward rows start (pushed back when the XP / goal sections exist)
 const ROW_GAP := 0.18
+const T_XP := 3.2
+const XP_LEN := 1.4
+const XP_H := 126.0
+const GOAL_H := 96.0
 
 var backdrop: ColorRect
 var card: Control
@@ -41,6 +46,27 @@ var _rng := RandomNumberGenerator.new()
 var _view := Vector2(Tuning.VIEW_W, Tuning.VIEW_H)
 var _card_h := 1000.0
 var _score_y := 284.0
+var pen: RefCounted = Pen.new()
+var fx_pen: RefCounted = Pen.new()
+# XP bar: segments [{"from": f01, "to": f01, "level": int}] played back-to-back; level-ups pop in between
+var _xp_segs: Array = []
+var _xp_gained := 0
+var _xp_level_ups := 0
+var _xp_fired := 0
+var _xp_title := ""
+var _goal_main := ""
+var _goal_sub := ""
+var _y_xp := 690.0
+var _y_goal := 690.0
+var _y_rows := 690.0
+var _t_rows := T_ROWS
+var _t_goal := T_ROWS
+# coins flying into the corner wallet
+var _coins: Array = []               ## {p0, p1, t, delay, v}
+var _coins_spawned := false
+var _wallet := 0.0
+var _wallet_target := 0
+var _wallet_pop := 0.0
 
 
 func _init() -> void:
@@ -107,11 +133,81 @@ func show_results(p_run: Dictionary, p_result: Dictionary, p_daily: Dictionary) 
 			var kind := str(u.get("kind", ""))
 			var item: Dictionary = GameData.get_item(kind, str(u.get("id", "")))
 			_rows.append(["star", "Unlocked %s: %s" % [_kind_name(kind), str(item.get("name", u.get("id", "")))], "", Art.C_GRAPE])
+	for lu in result.get("level_ups", []):
+		if lu is Dictionary:
+			var rt := str(lu.get("reward_text", ""))
+			_rows.push_front(["star", "Level %d!%s" % [int(lu.get("level", 0)), ("  " + rt) if rt != "" else ""], "", Art.C_GRAPE])
+	for g in result.get("goals_beaten", []):
+		if g is Dictionary:
+			var gr := int(g.get("reward", 0))
+			_rows.append(["target", "Goal reached: %s" % Art.thousands(int(g.get("score", 0))), ("+%d" % gr) if gr > 0 else "", Art.C_CORAL])
 	if _rows.size() > 5:
 		var extra := _rows.size() - 4
 		_rows = _rows.slice(0, 4)
 		_rows.append(["star", "+%d more rewards" % extra, "", Art.C_PINK])
+	_build_xp()
+	_build_goal()
+	_coins.clear()
+	_coins_spawned = false
+	_wallet_target = Save.coins
+	_wallet = float(maxi(0, Save.coins - int(run.get("coins", 0)) - int(result.get("daily_reward", 0)) - _row_coins()))
+	_wallet_pop = 0.0
 	_layout()
+
+
+func _row_coins() -> int:
+	var n := 0
+	for m in result.get("missions", []):
+		if m is Dictionary:
+			n += int(m.get("reward", 0))
+	n += int(result.get("goal_reward", 0))
+	return n
+
+
+## XP bar playback from end_run (level_before / xp_before / xp_next_before -> level / xp / xp_next).
+func _build_xp() -> void:
+	_xp_segs.clear()
+	_xp_fired = 0
+	_xp_gained = int(result.get("xp_gained", 0))
+	_xp_level_ups = 0
+	if not result.has("xp_gained"):
+		return
+	var after: Dictionary = result.get("_level_after", {})
+	var lvl_after := int(result.get("level", after.get("level", 1)))
+	var xp_after := int(result.get("xp", after.get("xp", 0)))
+	var next_after := maxi(1, int(result.get("xp_next", after.get("xp_next", 100))))
+	var before: Dictionary = result.get("_level_before", {})
+	var lvl_before := int(result.get("level_before", before.get("level", lvl_after - (result.get("level_ups", []) as Array).size())))
+	var xp_before := int(result.get("xp_before", before.get("xp", maxi(0, xp_after - _xp_gained))))
+	var next_before := maxi(1, int(result.get("xp_next_before", before.get("xp_next", next_after))))
+	_xp_title = str(after.get("title", ""))
+	_xp_level_ups = maxi(0, lvl_after - lvl_before)
+	if _xp_level_ups == 0:
+		_xp_segs.append({"from": float(xp_before) / next_before, "to": float(xp_after) / next_after, "level": lvl_after})
+	else:
+		_xp_segs.append({"from": float(xp_before) / next_before, "to": 1.0, "level": lvl_before})
+		for i in range(1, _xp_level_ups):
+			_xp_segs.append({"from": 0.0, "to": 1.0, "level": lvl_before + i})
+		_xp_segs.append({"from": 0.0, "to": float(xp_after) / next_after, "level": lvl_after})
+
+
+## One-more-run pull: "Only N to beat your best!" or the next goal on the ladder.
+func _build_goal() -> void:
+	_goal_main = ""
+	_goal_sub = ""
+	var score := int(run.get("score", 0))
+	var best_before := int(result.get("_best_before", result.get("best", score)))
+	var ng: Dictionary = result.get("next_goal", {}) if result.get("next_goal", {}) is Dictionary else {}
+	if not _new_best and best_before > score and score > 0:
+		_goal_main = "Only %s to beat your best!" % Art.thousands(best_before - score + 1)
+	elif _new_best:
+		_goal_main = "New record - keep it rolling!"
+	if not ng.is_empty() and int(ng.get("score", 0)) > 0:
+		var rw := int(ng.get("reward", 0))
+		_goal_sub = "Next goal: %s%s" % [Art.thousands(int(ng.get("score", 0))), ("  (+%d coins)" % rw) if rw > 0 else ""]
+		if _goal_main == "":
+			_goal_main = "Next goal: %s" % Art.thousands(int(ng.get("score", 0)))
+			_goal_sub = ("Reward: +%d coins" % rw) if rw > 0 else str(ng.get("text", ""))
 
 
 func _kind_name(kind: String) -> String:
@@ -137,16 +233,21 @@ func hide_results() -> void:
 func _layout() -> void:
 	_view = get_viewport().get_visible_rect().size if is_inside_tree() else Vector2(Tuning.VIEW_W, Tuning.VIEW_H)
 	var rows_h := 0.0 if _rows.is_empty() else 24.0 + _rows.size() * 64.0
-	_card_h = 690.0 + rows_h + 270.0
+	_y_xp = 690.0
+	_y_goal = _y_xp + (XP_H if not _xp_segs.is_empty() else 0.0)
+	_y_rows = _y_goal + (GOAL_H if _goal_main != "" else 0.0)
+	_t_goal = T_XP + (XP_LEN + 0.35 * _xp_level_ups if not _xp_segs.is_empty() else 0.0)
+	_t_rows = _t_goal + (0.35 if _goal_main != "" else 0.0)
+	_card_h = _y_rows + rows_h + 270.0
 	card.size = Vector2(CARD_W, _card_h)
-	var by := 690.0 + rows_h + 16.0
+	var by := _y_rows + rows_h + 16.0
 	play_btn.position = Vector2((CARD_W - 560.0) * 0.5, by)
 	home_btn.position = Vector2((CARD_W - 560.0) * 0.5, by + 136.0)
 
 
 func _on_backdrop_input(e: InputEvent) -> void:
-	if e is InputEventMouseButton and (e as InputEventMouseButton).pressed and _t > 0.5 and _t < T_ROWS + 0.2 * _rows.size():
-		_t = maxf(_t, T_ROWS + ROW_GAP * _rows.size() + 0.1)
+	if e is InputEventMouseButton and (e as InputEventMouseButton).pressed and _t > 0.5 and _t < _t_rows + 0.2 * _rows.size():
+		_t = maxf(_t, _t_rows + ROW_GAP * _rows.size() + 0.1)
 
 
 func _process(delta: float) -> void:
@@ -178,9 +279,23 @@ func _process(delta: float) -> void:
 	while _stat_fired < _stats.size() and _t >= T_STATS + STAT_GAP * _stat_fired:
 		Audio.play_sfx("combo", 1.0 + 0.12 * _stat_fired, -8.0, 0.0)
 		_stat_fired += 1
-	while _rows_fired < _rows.size() and _t >= T_ROWS + ROW_GAP * _rows_fired:
+	# XP bar: a tick per segment end, level-up fanfare on wraps
+	if not _xp_segs.is_empty():
+		while _xp_fired < _xp_segs.size() and _t >= _xp_seg_end(_xp_fired):
+			if _xp_fired < _xp_segs.size() - 1:
+				Audio.play_sfx("level_up" if Audio.has_sfx("level_up") else "unlock", 1.0, -2.0)
+				Audio.haptic("success")
+				_spawn_confetti(_card_to_screen(Vector2(CARD_W * 0.5, _y_xp + 60.0)), 40)
+			_xp_fired += 1
+	if not _coins_spawned and _t >= T_STATS + STAT_GAP * 3 + 0.45:
+		_coins_spawned = true
+		_spawn_coins()
+	while _rows_fired < _rows.size() and _t >= _t_rows + ROW_GAP * _rows_fired:
 		Audio.play_sfx("reward" if _rows_fired == 0 else "ui_toggle", 1.0, -4.0)
 		_rows_fired += 1
+	if _rows_fired >= _rows.size() and _t >= _t_rows + 0.6 and _coins.is_empty():
+		_wallet = move_toward(_wallet, float(_wallet_target), maxf(1.0, absf(float(_wallet_target) - _wallet)) * delta * 4.0)
+	_tick_coins(delta)
 	# buttons pop in
 	var bk := clampf((_t - 0.9) / 0.35, 0.0, 1.0)
 	for b in [play_btn, home_btn]:
@@ -190,6 +305,49 @@ func _process(delta: float) -> void:
 	fx.queue_redraw()
 
 
+func _xp_seg_len() -> float:
+	return (XP_LEN + 0.35 * _xp_level_ups) / float(maxi(_xp_segs.size(), 1))
+
+
+func _xp_seg_end(i: int) -> float:
+	return T_XP + _xp_seg_len() * float(i + 1)
+
+
+func _card_to_screen(p: Vector2) -> Vector2:
+	return card.position + p * card.scale.x
+
+
+func _wallet_pos() -> Vector2:
+	return Vector2(_view.x - 120.0, 64.0)
+
+
+func _spawn_coins() -> void:
+	var n := clampi(int(run.get("coins", 0)), 0, 14)
+	if n == 0:
+		return
+	var from := _card_to_screen(Vector2(40 + 290 + 48, 446 + 116 + 50))
+	var each := float(int(run.get("coins", 0))) / float(n)
+	for i in n:
+		var jitter := Vector2(_rng.randf_range(-40, 40), _rng.randf_range(-30, 30))
+		_coins.append({"p0": from + jitter, "t": 0.0, "delay": i * 0.06, "v": each,
+			"side": _rng.randf_range(-1.0, 1.0)})
+
+
+func _tick_coins(dt: float) -> void:
+	var i := _coins.size() - 1
+	var target := _wallet_pos() + Vector2(-38, 0)
+	while i >= 0:
+		var c: Dictionary = _coins[i]
+		c.t = float(c.t) + dt
+		if float(c.t) - float(c.delay) >= 0.6:
+			_wallet += float(c.v)
+			_wallet_pop = 1.0
+			Audio.play_sfx("collect", 1.3 + 0.05 * (i % 5), -14.0, 0.0)
+			_coins.remove_at(i)
+		i -= 1
+	_wallet_pop = maxf(0.0, _wallet_pop - dt * 4.0)
+
+
 func _score_now() -> int:
 	var f := clampf((_t - T_SCORE) / T_SCORE_LEN, 0.0, 1.0)
 	f = 1.0 - pow(1.0 - f, 3.0)
@@ -197,16 +355,22 @@ func _score_now() -> int:
 
 
 func _draw_card() -> void:
+	pen.begin(card)
+	_paint_card(pen)
+	pen.end()
+
+
+func _paint_card(cv: Object) -> void:
 	var cw := card.size.x
 	var r := Rect2(Vector2(0, 48), Vector2(cw, _card_h - 48))
-	Art.glossy_rrect(card, r, 60.0, Color("fff7fb"), Color(0.29, 0.1, 0.27, 0.25), 1.8, 0.0)
+	Art.glossy_rrect(cv, r, 60.0, Color("fff7fb"), Color(0.29, 0.1, 0.27, 0.25), 1.8, 0.0)
 	# header ribbon
 	var daily_done: bool = run.get("mode", "") == "daily" and bool(run.get("daily_objective_met", false))
 	var hcol := Art.C_MINT if daily_done else Art.C_PINK
 	var hr := Rect2(Vector2(70, 0), Vector2(cw - 140, 116))
-	Art.glossy_rrect(card, hr, 58.0, hcol, hcol.darkened(0.4), 1.0, 1.0)
-	Art.text(card, hr.get_center(), "DAILY DONE!" if daily_done else "GAME OVER", 62, Color.WHITE, 13, hcol.darkened(0.5), 700, 1.0)
-	Art.text(card, Vector2(cw * 0.5, 158), _cause_text(), 28, Color(Art.C_TEXT, 0.7), 0, Color.BLACK, 600)
+	Art.glossy_rrect(cv, hr, 58.0, hcol, hcol.darkened(0.4), 1.0, 1.0)
+	Art.text(cv, hr.get_center(), "DAILY DONE!" if daily_done else "GAME OVER", 62, Color.WHITE, 13, hcol.darkened(0.5), 700, 1.0)
+	Art.text(cv, Vector2(cw * 0.5, 158), _cause_text(), 28, Color(Art.C_TEXT, 0.7), 0, Color.BLACK, 600)
 	# score
 	var sy := _score_y
 	if _new_best and _t >= T_BEST:
@@ -219,32 +383,32 @@ func _draw_card() -> void:
 				Vector2(cw * 0.5, sy) + Vector2(cos(a - 0.12), sin(a - 0.12)) * r1,
 				Vector2(cw * 0.5, sy) + Vector2(cos(a + 0.12), sin(a + 0.12)) * r1,
 				Vector2(cw * 0.5, sy) + Vector2(cos(a + 0.09), sin(a + 0.09)) * r0])
-			card.draw_colored_polygon(pts, Color(Art.C_LEMON, 0.22 * kk))
-	Art.text(card, Vector2(cw * 0.5, sy - 54), "SCORE", 30, Color(Art.C_TEXT, 0.55), 0, Color.BLACK, 700)
+			cv.draw_colored_polygon(pts, Color(Art.C_LEMON, 0.22 * kk))
+	Art.text(cv, Vector2(cw * 0.5, sy - 54), "SCORE", 30, Color(Art.C_TEXT, 0.55), 0, Color.BLACK, 700)
 	var pop := 1.0
 	if _t > T_SCORE and _t < T_SCORE + T_SCORE_LEN + 0.3:
 		pop = 1.0 + 0.04 * sin(_t * 40.0) * clampf(T_SCORE + T_SCORE_LEN + 0.3 - _t, 0.0, 1.0)
 	if _best_fired:
 		var kb := clampf((_t - T_BEST) / 0.4, 0.0, 1.0)
 		pop *= 1.0 + sin(kb * PI) * 0.18
-	card.draw_set_transform(Vector2(cw * 0.5, sy + 12), 0.0, Vector2(pop, pop))
-	Art.text(card, Vector2.ZERO, Art.thousands(_score_now()), 104, Color.WHITE, 18, Color("7a2a6a"), 700, 1.2)
-	card.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	cv.draw_set_transform(Vector2(cw * 0.5, sy + 12), 0.0, Vector2(pop, pop))
+	Art.text(cv, Vector2.ZERO, Art.thousands(_score_now()), 104, Color.WHITE, 18, Color("7a2a6a"), 700, 1.2)
+	cv.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 	# best / new best stamp
 	if _best_fired and _new_best:
 		var kb := clampf((_t - T_BEST) / 0.35, 0.0, 1.0)
 		var s := lerpf(2.2, 1.0, 1.0 - pow(1.0 - kb, 3.0))
-		card.draw_set_transform(Vector2(cw * 0.5, sy + 104), -0.06, Vector2(s, s))
+		cv.draw_set_transform(Vector2(cw * 0.5, sy + 104), -0.06, Vector2(s, s))
 		var sr := Rect2(Vector2(-150, -32), Vector2(300, 64))
-		Art.glossy_rrect(card, sr, 32.0, Color(Art.C_LEMON, kb), Color(Color("c98a00"), kb), kb, kb)
-		Art.text(card, Vector2.ZERO, "NEW BEST!", 40, Color(1, 1, 1, kb), 8, Color(Color("b36b00"), kb), 700)
-		card.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+		Art.glossy_rrect(cv, sr, 32.0, Color(Art.C_LEMON, kb), Color(Color("c98a00"), kb), kb, kb)
+		Art.text(cv, Vector2.ZERO, "NEW BEST!", 40, Color(1, 1, 1, kb), 8, Color(Color("b36b00"), kb), 700)
+		cv.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 	elif not _new_best:
 		var best := int(result.get("best", run.get("score", 0)))
 		var bt := "BEST  " + Art.thousands(best)
 		var bw := Art.text_width(bt, 32, 700)
-		Art.icon(card, "trophy", Vector2(cw * 0.5 - bw * 0.5 - 22, sy + 104), 34.0, Art.C_LEMON.darkened(0.1))
-		Art.text(card, Vector2(cw * 0.5 + 14, sy + 104), bt, 32, Color(Art.C_TEXT, 0.85), 0, Color.BLACK, 700)
+		Art.icon(cv, "trophy", Vector2(cw * 0.5 - bw * 0.5 - 22, sy + 104), 34.0, Art.C_LEMON.darkened(0.1))
+		Art.text(cv, Vector2(cw * 0.5 + 14, sy + 104), bt, 32, Color(Art.C_TEXT, 0.85), 0, Color.BLACK, 700)
 	# stat tiles 2x2
 	for i in _stats.size():
 		var st: Array = _stats[i]
@@ -254,15 +418,15 @@ func _draw_card() -> void:
 		var t0 := T_STATS + STAT_GAP * i
 		var kt := clampf((_t - t0) / 0.3, 0.0, 1.0)
 		if kt <= 0.0:
-			card.draw_colored_polygon(Art.rrect_pts(tr, 30), Color(Art.C_TEXT, 0.06))
+			cv.draw_colored_polygon(Art.rrect_pts(tr, 30), Color(Art.C_TEXT, 0.06))
 			continue
 		var sc := 0.85 + 0.15 * kt + sin(kt * PI) * 0.06
-		card.draw_set_transform(tr.get_center(), 0.0, Vector2(sc, sc))
+		cv.draw_set_transform(tr.get_center(), 0.0, Vector2(sc, sc))
 		var lr := Rect2(-tr.size * 0.5, tr.size)
-		Art.glossy_rrect(card, lr, 30.0, Color.WHITE.lerp(st[4], 0.16), Color(st[4], 0.6), 0.6, 0.5)
-		Art.glossy_disc(card, lr.position + Vector2(48, 50), 32.0, st[4], 0.0)
-		Art.icon(card, st[0], lr.position + Vector2(48, 50), 36.0, Color("fff2c0") if st[0] == "coin" else Color.WHITE)
-		Art.text(card, lr.position + Vector2(170, 32), st[1], 20, Color(Art.C_TEXT, 0.6), 0, Color.BLACK, 700)
+		Art.glossy_rrect(cv, lr, 30.0, Color.WHITE.lerp(st[4], 0.16), Color(st[4], 0.6), 0.6, 0.5)
+		Art.glossy_disc(cv, lr.position + Vector2(48, 50), 32.0, st[4], 0.0)
+		Art.icon(cv, st[0], lr.position + Vector2(48, 50), 36.0, Color("fff2c0") if st[0] == "coin" else Color.WHITE)
+		Art.text(cv, lr.position + Vector2(170, 32), st[1], 20, Color(Art.C_TEXT, 0.6), 0, Color.BLACK, 700)
 		var v := float(st[2]) * clampf((_t - t0) / 0.45, 0.0, 1.0)
 		var vs := ""
 		match str(st[3]):
@@ -272,24 +436,26 @@ func _draw_card() -> void:
 				vs = "+" + Art.thousands(int(round(v)))
 			_:
 				vs = Art.thousands(int(round(v)))
-		Art.text(card, lr.position + Vector2(170, 66), vs, 38, Art.C_TEXT, 0, Color.BLACK, 700)
-		card.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+		Art.text(cv, lr.position + Vector2(170, 66), vs, 38, Art.C_TEXT, 0, Color.BLACK, 700)
+		cv.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	_paint_xp(cv, cw)
+	_paint_goal(cv, cw)
 	# reward rows
 	if not _rows.is_empty():
-		var y0 := 690.0
-		card.draw_line(Vector2(70, y0 - 8), Vector2(cw - 70, y0 - 8), Color(Art.C_TEXT, 0.1), 3.0, true)
+		var y0 := _y_rows
+		cv.draw_line(Vector2(70, y0 - 8), Vector2(cw - 70, y0 - 8), Color(Art.C_TEXT, 0.1), 3.0, true)
 		for i in _rows.size():
 			var rw: Array = _rows[i]
-			var t0 := T_ROWS + ROW_GAP * i
+			var t0 := _t_rows + ROW_GAP * i
 			var kr := clampf((_t - t0) / 0.3, 0.0, 1.0)
 			if kr <= 0.0:
 				continue
 			var x_off := (1.0 - (1.0 - pow(1.0 - kr, 3.0))) * 60.0
 			var rr := Rect2(Vector2(40 + x_off, y0 + 8 + i * 64), Vector2(cw - 80, 56))
 			var c: Color = rw[3]
-			card.draw_colored_polygon(Art.rrect_pts(rr, 28), Color(c, 0.16 * kr))
-			Art.glossy_disc(card, rr.position + Vector2(28, 28), 22.0, Color(c, kr), 0.0)
-			Art.icon(card, rw[0], rr.position + Vector2(28, 28), 26.0, Color(1, 1, 1, kr))
+			cv.draw_colored_polygon(Art.rrect_pts(rr, 28), Color(c, 0.16 * kr))
+			Art.glossy_disc(cv, rr.position + Vector2(28, 28), 22.0, Color(c, kr), 0.0)
+			Art.icon(cv, rw[0], rr.position + Vector2(28, 28), 26.0, Color(1, 1, 1, kr))
 			var txt: String = rw[1]
 			var right: String = rw[2]
 			var maxw := rr.size.x - 90.0 - (90.0 if right != "" else 0.0)
@@ -297,12 +463,84 @@ func _draw_card() -> void:
 			while fs > 16 and Art.text_width(txt, fs, 600) > maxw:
 				fs -= 1
 			var tw := Art.text_width(txt, fs, 600)
-			Art.text(card, rr.position + Vector2(64 + tw * 0.5, 28), txt, fs, Color(Art.C_TEXT, kr), 0, Color.BLACK, 600)
+			Art.text(cv, rr.position + Vector2(64 + tw * 0.5, 28), txt, fs, Color(Art.C_TEXT, kr), 0, Color.BLACK, 600)
 			if right != "":
 				var rx := rr.end.x - 30.0
-				Art.icon(card, "coin", Vector2(rx, rr.position.y + 28), 30.0, Color(Art.C_GOLD, kr))
+				Art.icon(cv, "coin", Vector2(rx, rr.position.y + 28), 30.0, Color(Art.C_GOLD, kr))
 				var rtw := Art.text_width(right, 26, 700)
-				Art.text(card, Vector2(rx - 24 - rtw * 0.5, rr.position.y + 28), right, 26, Color(Color("b36b00"), kr), 0, Color.BLACK, 700)
+				Art.text(cv, Vector2(rx - 24 - rtw * 0.5, rr.position.y + 28), right, 26, Color(Color("b36b00"), kr), 0, Color.BLACK, 700)
+
+
+func _paint_xp(cv: Object, cw: float) -> void:
+	if _xp_segs.is_empty():
+		return
+	var y := _y_xp
+	var k := clampf((_t - (T_XP - 0.3)) / 0.3, 0.0, 1.0)
+	if k <= 0.0:
+		return
+	# current segment
+	var seg_len := _xp_seg_len()
+	var si := clampi(int(floor((_t - T_XP) / seg_len)), 0, _xp_segs.size() - 1)
+	var seg: Dictionary = _xp_segs[si]
+	var f := clampf((_t - T_XP - seg_len * si) / seg_len, 0.0, 1.0)
+	f = 1.0 - pow(1.0 - f, 2.0)
+	var fill := lerpf(float(seg.from), float(seg.to), f)
+	var lvl := int(seg.level)
+	if _t >= _xp_seg_end(si) and si < _xp_segs.size() - 1:
+		lvl += 1
+	var lvl_pop := 0.0
+	for i in range(_xp_segs.size() - 1):
+		var te := _xp_seg_end(i)
+		if _t >= te and _t < te + 0.5:
+			lvl_pop = 1.0 - (_t - te) / 0.5
+	var col := Art.C_GRAPE
+	var badge := Vector2(84, y + 54)
+	var bs := 1.0 + 0.35 * sin(lvl_pop * PI)
+	Art.glossy_disc(cv, badge, 42.0 * bs * k, col, 0.8)
+	var bar := Rect2(Vector2(144, y + 62), Vector2(cw - 184, 30))
+	cv.draw_colored_polygon(Art.rrect_pts(bar, 15), Color(Art.C_TEXT, 0.12 * k))
+	if fill > 0.005:
+		Art.vgrad_poly(cv, Art.rrect_pts(Rect2(bar.position, Vector2(maxf(30.0, bar.size.x * fill), bar.size.y)), 15),
+			Color("c9a8ff"), col.darkened(0.1))
+	cv.draw_polyline(Art.closed(Art.rrect_pts(bar, 15)), Color(col.darkened(0.3), 0.6 * k), 3.0, true)
+	if lvl_pop > 0.0:
+		cv.draw_polyline(Art.closed(Art.rrect_pts(bar.grow(8.0 * (1.0 - lvl_pop)), 20)), Color(Art.C_GOLD, lvl_pop), 4.0, true)
+	Art.text(cv, badge + Vector2(0, -12), "LV", 18, Color(1, 1, 1, k), 0, Color.BLACK, 700)
+	Art.text(cv, badge + Vector2(0, 12), str(lvl), 32, Color(1, 1, 1, k), 6, Color(col.darkened(0.5), k), 700)
+	var xp_now := int(round(float(_xp_gained) * clampf((_t - T_XP) / (XP_LEN + 0.35 * _xp_level_ups), 0.0, 1.0)))
+	Art.text(cv, Vector2(bar.position.x + 4 + Art.text_width("+%d XP" % xp_now, 30, 700) * 0.5, y + 30), "+%d XP" % xp_now, 30,
+		Color(col.darkened(0.2), k), 0, Color.BLACK, 700)
+	if lvl_pop > 0.0 or (_xp_level_ups > 0 and _t >= _xp_seg_end(0)):
+		var lk := clampf(lvl_pop * 2.0, 0.0, 1.0) if lvl_pop > 0.0 else 1.0
+		Art.text(cv, Vector2(bar.end.x - 90, y + 30), "LEVEL UP!", int(28 + 8 * lvl_pop), Color(Art.C_GOLD.darkened(0.15), k * lk), 5,
+			Color(Color("7a3d00"), k * lk), 700)
+	elif _xp_title != "":
+		Art.text(cv, Vector2(bar.end.x - Art.text_width(_xp_title, 24, 700) * 0.5 - 4, y + 30), _xp_title, 24, Color(Art.C_TEXT, 0.6 * k), 0, Color.BLACK, 700)
+
+
+func _paint_goal(cv: Object, cw: float) -> void:
+	if _goal_main == "":
+		return
+	var k := clampf((_t - _t_goal) / 0.35, 0.0, 1.0)
+	if k <= 0.0:
+		return
+	var y := _y_goal
+	var s := 0.85 + 0.15 * k + sin(k * PI) * 0.05
+	var c := Vector2(cw * 0.5, y + 44)
+	cv.draw_set_transform(c, -0.015, Vector2(s, s))
+	var r := Rect2(Vector2(-(cw - 80) * 0.5, -40), Vector2(cw - 80, 80))
+	var col := Art.C_CORAL
+	Art.glossy_rrect(cv, r, 30.0, Color(Color("fff1e6"), k), Color(col, k), 0.6 * k, 0.6 * k)
+	Art.glossy_disc(cv, Vector2(r.position.x + 42, 0), 26.0, Color(col, k), 0.0)
+	Art.icon(cv, "target", Vector2(r.position.x + 42, 0), 30.0, Color(1, 1, 1, k))
+	var ty := -12.0 if _goal_sub != "" else 0.0
+	var fs := 30
+	while fs > 18 and Art.text_width(_goal_main, fs, 700) > r.size.x - 110.0:
+		fs -= 1
+	Art.text(cv, Vector2(r.position.x + 82 + Art.text_width(_goal_main, fs, 700) * 0.5, ty), _goal_main, fs, Color(col.darkened(0.35), k), 0, Color.BLACK, 700)
+	if _goal_sub != "":
+		Art.text(cv, Vector2(r.position.x + 82 + Art.text_width(_goal_sub, 22, 700) * 0.5, 20), _goal_sub, 22, Color(Art.C_TEXT, 0.7 * k), 0, Color.BLACK, 700)
+	cv.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
 func _cause_text() -> String:
@@ -340,10 +578,41 @@ func _tick_confetti(dt: float) -> void:
 
 
 func _draw_fx() -> void:
+	fx_pen.begin(fx)
+	_paint_fx(fx_pen)
+	fx_pen.end()
+
+
+func _paint_fx(fp: Object) -> void:
+	# wallet pill (top-right) that the run's coins fly into
+	if _coins_spawned or _t > T_STATS + STAT_GAP * 3:
+		var wa := clampf((_t - (T_STATS + STAT_GAP * 3)) / 0.3, 0.0, 1.0)
+		var wp := _wallet_pos()
+		var ws := 1.0 + 0.18 * _wallet_pop
+		fp.draw_set_transform(wp, 0.0, Vector2(ws, ws))
+		var wt := Art.thousands(int(round(_wallet)))
+		var w := Art.text_width(wt, 30, 700) + 84.0
+		var r := Rect2(Vector2(-w * 0.5, -28), Vector2(w, 56))
+		Art.glossy_rrect(fp, r, 28.0, Color(Color("fff7fb"), wa), Color(Color("b36b00"), wa), 0.8 * wa, wa)
+		Art.icon(fp, "coin", Vector2(r.position.x + 30, 0), 40.0, Color(Art.C_GOLD, wa))
+		Art.text(fp, Vector2(r.position.x + 56 + Art.text_width(wt, 30, 700) * 0.5, 0), wt, 30, Color(Art.C_TEXT, wa), 0, Color.BLACK, 700)
+		fp.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	var target := _wallet_pos() + Vector2(-38, 0)
+	for c in _coins:
+		var lt := float(c.t) - float(c.delay)
+		if lt < 0.0:
+			continue
+		var f := clampf(lt / 0.6, 0.0, 1.0)
+		var e := f * f
+		var p0: Vector2 = c.p0
+		var ctrl := Vector2(lerpf(p0.x, target.x, 0.3) + float(c.side) * 120.0, minf(p0.y, target.y) - 60.0)
+		var q := p0.lerp(ctrl, e).lerp(ctrl.lerp(target, e), e)
+		var sz := lerpf(34.0, 24.0, e) * (1.0 + 0.3 * sin(minf(lt / 0.15, 1.0) * PI))
+		Art.icon(fp, "coin", q, sz, Art.C_GOLD)
 	for c in _confetti:
 		var a := clampf(float(c.life) / 0.5, 0.0, 1.0)
 		var s: float = c.s
 		var flip := absf(sin(float(c.r) * 1.7))
-		fx.draw_set_transform(c.p, c.r, Vector2(1.0, 0.35 + 0.65 * flip))
-		fx.draw_colored_polygon(Art.rrect_pts(Rect2(Vector2(-s * 0.5, -s * 0.3), Vector2(s, s * 0.6)), s * 0.15, 2), Color(c.c, a))
-	fx.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+		fp.draw_set_transform(c.p, c.r, Vector2(1.0, 0.35 + 0.65 * flip))
+		fp.draw_colored_polygon(Art.rrect_pts(Rect2(Vector2(-s * 0.5, -s * 0.3), Vector2(s, s * 0.6)), s * 0.15, 2), Color(c.c, a))
+	fp.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)

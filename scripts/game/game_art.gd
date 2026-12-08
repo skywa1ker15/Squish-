@@ -169,7 +169,7 @@ static func star_pts(c: Vector2, ro: float, ri: float, n: int = 5, rot: float = 
 
 
 ## Polygon filled with a vertical gradient (top colour -> bottom colour).
-static func vgrad_poly(ci: CanvasItem, pts: PackedVector2Array, top: Color, bottom: Color) -> void:
+static func vgrad_poly(ci: Object, pts: PackedVector2Array, top: Color, bottom: Color) -> void:
 	if pts.size() < 3:
 		return
 	var y0 := INF
@@ -186,7 +186,7 @@ static func vgrad_poly(ci: CanvasItem, pts: PackedVector2Array, top: Color, bott
 
 
 ## Glossy jelly disc: soft drop shadow, gradient body, dark rim, top gloss + specular dot.
-static func glossy_disc(ci: CanvasItem, c: Vector2, r: float, col: Color, shadow: float = 1.0) -> void:
+static func glossy_disc(ci: Object, c: Vector2, r: float, col: Color, shadow: float = 1.0) -> void:
 	if shadow > 0.0:
 		ci.draw_colored_polygon(ellipse_pts(c + Vector2(0, r * 0.16), r * 1.02, r * 0.98, 0.0, 40), Color(0.2, 0.05, 0.18, 0.22 * shadow))
 	var body := circle_pts(c, r, 48)
@@ -200,7 +200,7 @@ static func glossy_disc(ci: CanvasItem, c: Vector2, r: float, col: Color, shadow
 
 
 ## Glossy pill / rounded panel with a vertical gradient, rim and gloss strip.
-static func glossy_rrect(ci: CanvasItem, r: Rect2, rad: float, col: Color, rim: Color = Color(0, 0, 0, 0),
+static func glossy_rrect(ci: Object, r: Rect2, rad: float, col: Color, rim: Color = Color(0, 0, 0, 0),
 		shadow: float = 1.0, gloss: float = 1.0) -> void:
 	if shadow > 0.0:
 		var so := clampf(r.size.y * 0.08, 4.0, 12.0) * minf(shadow, 1.3)
@@ -217,7 +217,7 @@ static func glossy_rrect(ci: CanvasItem, r: Rect2, rad: float, col: Color, rim: 
 # ------------------------------------------------------------------ icons
 
 ## Vector icon centred at c, s = size (box edge).
-static func icon(ci: CanvasItem, name: String, c: Vector2, s: float, col: Color) -> void:
+static func icon(ci: Object, name: String, c: Vector2, s: float, col: Color) -> void:
 	var w := maxf(2.0, s * 0.13)
 	var h := s * 0.5
 	match name:
@@ -330,7 +330,7 @@ static func icon(ci: CanvasItem, name: String, c: Vector2, s: float, col: Color)
 # ------------------------------------------------------------------ text
 
 ## Draws text centred at c (both axes) with an optional outline and soft drop shadow.
-static func text(ci: CanvasItem, c: Vector2, s: String, size: int, col: Color, outline: int = 0,
+static func text(ci: Object, c: Vector2, s: String, size: int, col: Color, outline: int = 0,
 		outline_col: Color = Color(0.29, 0.13, 0.25, 1.0), weight: int = 700, shadow: float = 0.0) -> void:
 	var f := font(weight)
 	var w := f.get_string_size(s, HORIZONTAL_ALIGNMENT_LEFT, -1, size).x
@@ -347,7 +347,7 @@ static func text(ci: CanvasItem, c: Vector2, s: String, size: int, col: Color, o
 
 
 ## Sticker-style title text: thick dark outer outline, coloured inner band, white fill, drop shadow.
-static func title(ci: CanvasItem, c: Vector2, s: String, size: int, col: Color, alpha: float = 1.0) -> void:
+static func title(ci: Object, c: Vector2, s: String, size: int, col: Color, alpha: float = 1.0) -> void:
 	var f := font(700)
 	var w := f.get_string_size(s, HORIZONTAL_ALIGNMENT_LEFT, -1, size).x
 	var base := Vector2(c.x - w * 0.5, c.y + (f.get_ascent(size) - f.get_descent(size)) * 0.5)

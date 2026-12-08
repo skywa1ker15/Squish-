@@ -323,7 +323,10 @@ func flash_expression(expr: String, duration: float, blob: Blob = null) -> void:
 
 
 ## Base expressions + gaze. droplet_pts: idle droplet positions in SCREEN space.
-func update_faces(dt: float, cw: CollisionWorld, droplet_pts: PackedVector2Array, combo: int) -> void:
+## hz_dist / hz_pos (optional, per blob index): nearest hazard surface distance (minus radius) and its position,
+## precomputed by the game's danger pass so the hazards aren't scanned twice per frame.
+func update_faces(dt: float, cw: CollisionWorld, droplet_pts: PackedVector2Array, combo: int,
+		hz_dist: Array[float] = [], hz_pos: Array[Vector2] = []) -> void:
 	if state == "dead":
 		return
 	var list := get_blobs()
@@ -333,7 +336,10 @@ func update_faces(dt: float, cw: CollisionWorld, droplet_pts: PackedVector2Array
 		# nearest hazard surface
 		var hz_d := INF
 		var hz_p := Vector2.ZERO
-		if cw != null:
+		if hz_dist.size() > i:
+			hz_d = hz_dist[i]
+			hz_p = hz_pos[i] if hz_pos.size() > i else bl.center
+		elif cw != null:
 			for h in cw.hazards:
 				var r: Rect2 = h.rect
 				if r.grow(SURPRISE_DIST + bl.radius).has_point(bl.center):
@@ -372,3 +378,13 @@ func update_faces(dt: float, cw: CollisionWorld, droplet_pts: PackedVector2Array
 			if bp != Vector2.ZERO:
 				look = (bp - bl.center).normalized()
 		bl.look_dir = bl.look_dir.lerp(look, 1.0 - exp(-dt * 10.0)) if look != Vector2.ZERO else Vector2.ZERO
+
+
+## Dash: carry the control target along the dash so the drive spring doesn't yank the blob back.
+func dash_target(dir: Vector2, dist: float) -> void:
+	if state != "single":
+		return
+	targets[0] = a.center + dir.normalized() * dist
+	_clamp_targets()
+	if _driving:
+		a.set_target(targets[0])

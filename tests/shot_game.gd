@@ -54,6 +54,36 @@ func _initialize() -> void:
 	game.hud.banner("NEW!", "Saw Spiral", Color("ff6fa8"), "new")
 	await _play(0.5)
 	await shot(prefix + "_4b_new")
+	# overhaul moments: near-miss popup, dash charge, fever, zone banner, event countdown / chip
+	game.run.combo = 12
+	game.run.combo_timer = 1.5
+	game.run.fever = 62.0
+	game.run.streak_time = 50.0
+	game.hud.popup(game.player.a.center + Vector2(60, -40), "CLOSE!", "+40", Color("5ab8ff"))
+	await _play(0.22)
+	await shot(prefix + "_8_near_miss")
+	game.dash_cooldown = 0.0
+	game.input.set_bot_squeeze(true)
+	await _play(0.5)
+	await shot(prefix + "_9_dash_charge")
+	game.input.set_bot_squeeze(false)
+	await _play(0.12)
+	await shot(prefix + "_9b_dash")
+	await _play(0.8)
+	game.start_fever()
+	await _play(0.7)
+	await shot(prefix + "_10_fever")
+	await _play(2.0)
+	await shot(prefix + "_10b_fever_mid")
+	game.force_zone(1)
+	await _play(0.6)
+	await shot(prefix + "_11_zone")
+	await _play(3.0)
+	game.announce_event("chaser")
+	await _play(0.7)
+	await shot(prefix + "_12_event_announce")
+	await _play(2.4)
+	await shot(prefix + "_12b_event_active")
 	game.pause()
 	for i in 30:
 		await process_frame
@@ -76,10 +106,27 @@ func _initialize() -> void:
 	game.end_result["missions"] = [{"desc": "Collect 150 droplets in one run", "reward": 60}, {"desc": "Split 5 times", "reward": 40}]
 	game.end_result["achievements"] = [{"name": "Combo Master"}]
 	game.end_result["unlocks"] = [{"kind": "skin", "id": "mint"}]
+	if prefix.contains("nobest"):
+		game.end_result["new_best"] = false
+		game.end_result["_best_before"] = int(game.end_result["_run"].get("score", 0)) + 742
+		game.end_result["best"] = game.end_result["_best_before"]
+	if not game.end_result.has("xp_gained"):
+		game.end_result["xp_gained"] = 340
+		game.end_result["level_before"] = 4
+		game.end_result["xp_before"] = 380
+		game.end_result["xp_next_before"] = 500
+		game.end_result["level"] = 5
+		game.end_result["xp"] = 220
+		game.end_result["xp_next"] = 600
+		game.end_result["level_ups"] = [{"level": 5, "reward_text": "+50 coins"}]
+		game.end_result["next_goal"] = {"score": 10000, "text": "Score 10,000", "reward": 100}
 	game.results.show_results(game.end_result["_run"], game.end_result, game.daily)
 	for i in 100:
 		await process_frame
 	await shot(prefix + "_7a_results_tally")
+	for i in 130:
+		await process_frame
+	await shot(prefix + "_7b_results_xp")
 	for i in 200:
 		await process_frame
 	await shot(prefix + "_7_results")
@@ -89,7 +136,7 @@ func _initialize() -> void:
 func _play(seconds: float) -> void:
 	var frames := int(seconds * 60.0)
 	for i in frames:
-		await physics_frame
+		await process_frame
 		t += 1.0 / 60.0
 		if game.state != "running":
 			continue

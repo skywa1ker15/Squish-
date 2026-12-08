@@ -211,5 +211,149 @@ func _initialize() -> void:
 	game.queue_free()
 	await process_frame
 	check(is_equal_approx(Engine.time_scale, 1.0), "time scale 1.0 after leaving the game")
+	check(Input.use_accumulated_input, "accumulated input restored after leaving the game")
+	await _skills_test()
 	print("RESULT: %s (%d failures)" % ["PASS" if fails == 0 else "FAIL", fails])
 	quit(1 if fails > 0 else 0)
+
+
+func _frames(n: int) -> void:
+	for i in n:
+		await process_frame
+
+
+## White-box checks of the overhaul systems on a fresh endless run.
+func _skills_test() -> void:
+	var g: Node2D = Game.new()
+	g.setup({"mode": "endless", "seed": 99, "theme": "candy"})
+	root.add_child(g)
+	await _frames(5)
+	check(not Input.use_accumulated_input, "game disables accumulated input (every touch event applied)")
+	g.input.inject_touch(0, true, Vector2(360, 1000))
+	await _frames(30)
+	check(g.state == "running", "skills: run started")
+	var a: Blob = g.player.a
+	# ---- near miss: brush a hazard, then leave it without a hit
+	g.set_process(false)
+	g.run.invuln = 0.0
+	g.run.add_droplet("common", false)
+	g.run.add_droplet("common", false)
+	var combo0: int = g.run.combo
+	var score0: int = g.run.score()
+	var c: Vector2 = a.center
+	g.cw.clear()
+	g.cw.add_hazard(Geo.circle(c + Vector2(a.radius + 34.0, 0), 20.0), null)
+	g._update_danger()
+	g._check_rules(1.0 / 60.0)
+	check(g.danger > 0.5, "danger rises next to a hazard (%.2f)" % g.danger)
+	check(g.run.hp == g.run.max_hp, "brushing (not touching) doesn't hurt")
+	g.cw.clear()
+	g._update_danger()
+	g._check_rules(1.0 / 60.0)
+	check(g.run.near_misses == 1 and g.run.score() > score0, "near miss awarded on leaving the hazard (score %d -> %d)" % [score0, g.run.score()])
+	check(g.run.combo == combo0 and g.run.fever > 0.0, "near miss keeps combo, feeds fever")
+	check(g.hud.popups.active_count() > 0, "CLOSE! popup shown")
+	# same hazard again right away: cooldown
+	g.set_process(true)
+	await _frames(70)
+	check(g.hud.popups.active_count() == 0, "popups fly into the score and expire")
+	# ---- dash: hold squeeze >= DASH_CHARGE_TIME, release
+	g.dash_cooldown = 0.0
+	g._in_sq_band = false
+	g.input.set_bot_squeeze(true)
+	await _frames(int(Tuning.DASH_CHARGE_TIME * 60.0) + 8)
+	check(g.dash_charge >= 1.0, "holding squeeze charges the dash (%.2f)" % g.dash_charge)
+	g.input.inject_drag(0, Vector2(360, 900))
+	var d0: int = g.run.dashes
+	g.input.set_bot_squeeze(false)
+	await process_frame
+	check(g.run.dashes == d0 + 1 and g.dash_cooldown > 0.0, "release launches a dash with cooldown")
+	check(g.player.a.velocity.length() > 600.0, "dash bursts the blob (%.0f px/s)" % g.player.a.velocity.length())
+	# quick tap squeeze -> no dash
+	await _frames(int(Tuning.DASH_COOLDOWN * 60.0) + 5)
+	g.input.set_bot_squeeze(true)
+	await _frames(6)
+	g.input.set_bot_squeeze(false)
+	await process_frame
+	check(g.run.dashes == d0 + 1, "a short squeeze never dashes")
+	# ---- fever
+	g.run.fever = Tuning.FEVER_MAX - 1.0
+	var r: Dictionary = g.run.add_near_miss()
+	if r.fever_full:
+		g.start_fever()
+	await _frames(3)
+	check(g.run.fever_active(), "full meter starts fever")
+	var slow := false
+	for i in 30:
+		await process_frame
+		slow = slow or Engine.time_scale < 0.95
+	check(slow, "fever start has a short slow-mo")
+	await _frames(30)
+	check(is_equal_approx(Engine.time_scale, 1.0), "slow-mo restored during fever (%.2f)" % Engine.time_scale)
+	var hp0: int = g.run.hp
+	g.run.invuln = 0.0
+	g._in_safe = false
+	g._hit(g.player.a, "Test", g.player.a.center, Vector2.UP, false)
+	check(g.run.hp == hp0, "hazards don't hurt during fever")
+	var drops0: float = g.run.drop_points
+	g.run.add_droplet("common", false)
+	check(g.run.drop_points - drops0 >= 29.0, "fever triples droplets")
+	await _frames(int(Tuning.FEVER_TIME * 60.0) + 30)
+	check(not g.run.fever_active(), "fever ends")
+	# ---- zones
+	var t0: String = g.current_zone_theme
+	g.force_zone(1)
+	await _frames(2)
+	check(g.run.zone == 1 and g.current_zone_theme == g.zone_themes[1] and g.current_zone_theme != t0, "zone 2 switches theme (%s -> %s)" % [t0, g.current_zone_theme])
+	check(g.background.theme_id == g.current_zone_theme, "background follows the zone theme")
+	check(g.run.bonus_coins >= 10, "zone coin bonus")
+	check(g.hud.banners.has_kind("zone"), "zone banner shown")
+	var seen := {}
+	for i in 10:
+		seen[g.zone_theme(i)] = true
+	check(seen.size() == 10 and g.zone_theme(0) == "candy", "zone order: equipped theme first, then every other theme")
+	# ---- events
+	g.announce_event("rush")
+	check(g.event_state == "announce" and g.hud.banners.has_kind("event"), "event announced with a banner")
+	await _frames(int(g.EVENT_ANNOUNCE * 60.0) + 5)
+	check(g.event_state == "active" and g.event_id == "rush" and is_equal_approx(g.run.score_boost, 2.0), "rush starts after the countdown (x2 score)")
+	await _frames(2)
+	var sp: float = g.scroll_speed
+	check(sp > Tuning.SCROLL_BASE * 1.2, "rush speeds up the scroll (%.0f)" % sp)
+	g.start_event_now("chaser")
+	check(g.event_id == "chaser" and g.event_state == "active", "chaser event starts")
+	var cnt0: int = g.run.events
+	for i in 3:
+		g._on_collected("rare", g.player.a.center, Color.GOLD, g.player.a)
+	check(g.event_state == "idle", "3 golden droplets make the chaser retreat")
+	check(cnt0 >= 2, "events counted (%d)" % cnt0)
+	await _frames(5)
+	# ---- clutch: 10 s on the last heart
+	g.run.hp = 1
+	g.run.invuln = 0.0
+	var cl0: int = g.run.clutches
+	g._clutch_t = 9.9
+	await _frames(20)
+	check(g.run.clutches == cl0 + 1, "clutch bonus after 10 s on the last heart")
+	g.run.hp = g.run.max_hp
+	# ---- environmental reaction: impact bumps the solid (if obstacles support it)
+	var Bumper := GDScript.new()
+	Bumper.source_code = "extends RefCounted\nvar got := false\nfunc bump(_p: Vector2, _s: float) -> void:\n\tgot = true\n"
+	Bumper.reload()
+	var bm: RefCounted = Bumper.new()
+	g.set_process(false)
+	g.cw.clear()
+	g.cw.add_solid(Geo.rect(Vector2(300, 600), Vector2(100, 100)), bm)
+	g._on_impact(900.0, Vector2(300, 552), Vector2.UP, g.player.a)
+	check(bm.got, "blob impact bumps the jelly it hit")
+	g.set_process(true)
+	# ---- quality setting
+	var save: Node = root.get_node("Save")
+	save.set_setting("quality", "low")
+	check(Tuning.quality == 0 and not g.quality_auto, "quality setting 'low' pins Tuning.quality = 0")
+	save.set_setting("quality", "auto")
+	check(g.quality_auto, "quality 'auto' re-enables the scaler")
+	Tuning.quality = 2
+	g.queue_free()
+	await _frames(2)
+	check(is_equal_approx(Engine.time_scale, 1.0) and Input.use_accumulated_input, "clean exit after the skills test")
