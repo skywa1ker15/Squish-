@@ -8,6 +8,69 @@ const DISC_SIZE := 128
 
 static var _cache: Dictionary = {}
 
+# ---- shared sprite atlas: every blob / face / trail shape in ONE texture so each system batches into one draw
+const A_DISC := 0
+const A_SOFT := 1
+const A_RING := 2
+const A_STAR := 3
+const A_HEART := 4
+const A_TWINKLE := 5
+const A_FLAKE := 6
+const A_BUBBLE := 7
+const ATLAS_KINDS := ["disc", "soft", "ring", "star", "heart", "twinkle", "flake", "bubble"]
+const ATLAS_SIZE := 256
+## cell rects in pixels: disc gets a big cell (it is drawn largest), the rest 64 px cells. Shapes are rasterised
+## into the cell minus a transparent pad so mip levels do not bleed between neighbours.
+const ATLAS_CELLS := [Rect2(0, 0, 128, 128), Rect2(128, 0, 64, 64), Rect2(192, 0, 64, 64), Rect2(128, 64, 64, 64),
+	Rect2(192, 64, 64, 64), Rect2(0, 128, 64, 64), Rect2(64, 128, 64, 64), Rect2(128, 128, 64, 64)]
+static var _atlas: ImageTexture = null
+static var _atlas_uv: Array[Rect2] = []
+
+
+## The shared atlas texture (built once, mipmapped). Use atlas_uv(kind) for the UV rect of a shape.
+static func atlas() -> ImageTexture:
+	if _atlas != null:
+		return _atlas
+	var sz := ATLAS_SIZE
+	var data := PackedByteArray()
+	data.resize(sz * sz * 4)
+	data.fill(255)
+	for i in sz * sz:
+		data[i * 4 + 3] = 0
+	_atlas_uv.clear()
+	for k in ATLAS_KINDS.size():
+		var cell: Rect2 = ATLAS_CELLS[k]
+		var pad := 6 if k == A_DISC else 4
+		var x0 := int(cell.position.x) + pad
+		var y0 := int(cell.position.y) + pad
+		var n := int(cell.size.x) - pad * 2
+		var half := n * 0.5
+		var px := 1.0 / half
+		var kind: String = ATLAS_KINDS[k]
+		for y in n:
+			var row := ((y0 + y) * sz + x0) * 4 + 3
+			for x in n:
+				var p := Vector2((x + 0.5 - half) / half, (y + 0.5 - half) / half)
+				var a := clampf(_shape_alpha(kind, p, px), 0.0, 1.0)
+				data[row + x * 4] = int(a * 255.0 + 0.5)
+		_atlas_uv.append(Rect2(float(x0) / sz, float(y0) / sz, float(n) / sz, float(n) / sz))
+	var img := Image.create_from_data(sz, sz, false, Image.FORMAT_RGBA8, data)
+	img.generate_mipmaps()
+	_atlas = ImageTexture.create_from_image(img)
+	return _atlas
+
+
+## UV rect (0..1) of an atlas shape (A_* constant).
+static func atlas_uv(kind: int) -> Rect2:
+	if _atlas == null:
+		atlas()
+	return _atlas_uv[kind]
+
+
+## UV of a fully opaque white texel (centre of the disc) for untextured fills.
+static func atlas_white() -> Vector2:
+	return atlas_uv(A_DISC).get_center()
+
 
 ## kind: disc | soft | ring | star | heart | twinkle | flake | bubble
 static func tex(kind: String) -> Texture2D:

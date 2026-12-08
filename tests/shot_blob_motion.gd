@@ -30,7 +30,7 @@ func _initialize() -> void:
 	root.add_child(deco)
 	var labels := ["stretch (driven right)", "braking squash", "squeeze through slot", "impact on block",
 		"safe-zone shield", "spawn pop", "death inflate", "glow skin, fast up"]
-	var frames := [9, 22, 50, 14, 30, 8, 20, 9]
+	var frames := [5, 22, 50, 14, 30, 8, 20, 6]
 	var shot_frame := 52
 	for i in 8:
 		var cell := Vector2((i % 2) * 360, (i / 2) * 320)
@@ -48,8 +48,8 @@ func _initialize() -> void:
 		b.get_node("Face").auto_blink = false
 		match i:
 			0:
-				b.teleport(c + Vector2(-110, 0))
-				b.set_target(c + Vector2(160, 0))
+				b.teleport(c + Vector2(-130, 0))
+				b.set_target(c + Vector2(130, 0))
 			1:
 				b.teleport(c + Vector2(-140, 0))
 				b.set_target(c + Vector2(40, 0))

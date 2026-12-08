@@ -12,6 +12,18 @@ uniform float flash : hint_range(0.0, 1.0) = 0.0;
 uniform float shield : hint_range(0.0, 1.0) = 0.0;
 uniform float time_offset = 0.0;
 uniform float alpha_mul : hint_range(0.0, 1.0) = 1.0;
+uniform float fever : hint_range(0.0, 1.0) = 0.0;     // golden glossy shimmer
+uniform float charge : hint_range(0.0, 1.0) = 0.0;    // dash charge: glowing core
+uniform vec4 core_color : source_color = vec4(1.0, 0.85, 0.93, 1.0);
+// The blob submits ONE triangle array: jelly vertices carry the material-frame UV (0..1); every other vertex
+// (shadow, outline, face, sparkles) carries an atlas UV offset by +2 in x and is drawn as texture * vertex colour.
+
+// fragment COLOR arrives pre-multiplied by texture(TEXTURE, UV); keep the raw vertex colour instead
+varying vec4 vcol;
+
+void vertex() {
+	vcol = COLOR;
+}
 
 float hash21(vec2 p) {
 	p = fract(p * vec2(123.34, 456.21));
@@ -193,6 +205,10 @@ vec3 skin_albedo(vec2 q, float t, inout vec3 emis) {
 }
 
 void fragment() {
+	if (UV.x > 1.5) {
+		vec4 tc = texture(TEXTURE, UV - vec2(2.0, 0.0));
+		COLOR = vec4(vcol.rgb * tc.rgb, vcol.a * tc.a * alpha_mul);
+	} else {
 	vec2 p = UV * 2.0 - 1.0;
 	float r2 = clamp(dot(p, p), 0.0, 1.0);
 	float r = sqrt(r2);
@@ -200,6 +216,10 @@ void fragment() {
 
 	vec3 emis = vec3(0.0);
 	vec3 alb = skin_albedo(p, t, emis);
+	if (fever > 0.0) {
+		vec3 gold = mix(vec3(1.0, 0.86, 0.32), vec3(1.0, 0.62, 0.12), smoothstep(-1.0, 1.0, p.y + 0.3 * p.x));
+		alb = mix(alb, gold * mix(vec3(1.0), alb * 0.5 + 0.6, 0.25), fever * 0.82);
+	}
 
 	// pseudo-3D sphere
 	float z = sqrt(1.0 - r2);
@@ -235,8 +255,22 @@ void fragment() {
 	col += vec3(1.0) * (hl * 0.68 + ph * 0.25 + spark * 0.85 + spark2 * 0.5) * gloss;
 
 	col += emis;
+	if (fever > 0.0) {
+		float band = pow(max(0.0, sin((p.x * 0.9 + p.y) * 2.6 - t * 4.2)), 14.0);
+		float band2 = pow(max(0.0, sin((p.x * 0.9 + p.y) * 2.6 - t * 4.2 + 0.7)), 30.0);
+		col += vec3(1.0, 0.97, 0.8) * (band * 0.45 + band2 * 0.3) * fever * (1.0 - r2 * 0.6);
+		col += vec3(1.0, 0.95, 0.75) * hl * 0.25 * fever;
+	}
+	if (charge > 0.0) {
+		float pulse = 0.82 + 0.18 * sin(t * (7.0 + 16.0 * charge));
+		float size = mix(0.12, 0.55, charge);
+		float core_g = exp(-r2 / (size * size)) * pulse;
+		col = mix(col, core_color.rgb + vec3(0.25), clamp(core_g * charge * 0.9, 0.0, 1.0));
+		col += core_color.rgb * exp(-r2 / (size * size * 0.25)) * charge * 0.6;
+	}
 	col = mix(col, col + vec3(0.18, 0.4, 0.36) * (0.4 + 0.6 * rim), shield * 0.5);
 	col = mix(col, vec3(1.0), flash);
 	float a = 1.0 - translucency * 0.18 * core;
-	COLOR = vec4(col, a * alpha_mul * COLOR.a);
+	COLOR = vec4(col, a * alpha_mul * vcol.a);
+	}
 }

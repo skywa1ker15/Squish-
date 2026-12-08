@@ -18,6 +18,10 @@ class Magnet:
 
 func _initialize() -> void:
 	await process_frame
+	if DisplayServer.get_name() != "headless":
+		await _bench_render()
+		quit(0)
+		return
 	_test_stability()
 	_test_recovery()
 	_test_squeeze_width()
@@ -25,6 +29,14 @@ func _initialize() -> void:
 	_test_crush()
 	_test_bouncer_and_impact()
 	_test_death()
+	_test_response()
+	_test_variable_dt()
+	_test_dash()
+	_test_charge()
+	_test_fever()
+	_test_react()
+	_test_danger()
+	_test_idle()
 	_test_perf()
 	print("RESULT: %s (%d failures)" % ["PASS" if fails == 0 else "FAIL", fails])
 	quit(0 if fails == 0 else 1)
@@ -309,6 +321,323 @@ func _test_perf() -> void:
 		b.set_target(Vector2(360 + sin(i * 0.05) * 140.0, 640 + cos(i * 0.07) * 120.0))
 		b.step(1.0 / 60.0, cw)
 	var us := float(Time.get_ticks_usec() - t0) / n
-	print("INFO step cost: %.3f ms per step (3 substeps, %d points, 7 solids nearby)" % [us / 1000.0, b.point_count])
+	print("INFO step cost: %.3f ms per step (dt 1/60 = 2 substeps, %d points, 7 solids nearby)" % [us / 1000.0, b.point_count])
 	check(us < 2500.0, "step_cost", "%.3f ms" % (us / 1000.0))
 	b.free()
+
+
+# ---------------------------------------------------------------- responsiveness / personality
+
+## 200 px step response at a given frame dt: [time to 90 %, overshoot px, final error px]
+func _step_response(dt: float) -> Vector3:
+	var b := make_blob(Vector2(260, 640))
+	var cw := world()
+	for i in int(0.5 / dt):
+		b.set_target(Vector2(260, 640))
+		b.step(dt, cw)
+	var t := 0.0
+	var t90 := -1.0
+	var over := 0.0
+	while t < 1.0:
+		b.set_target(Vector2(460, 640))
+		b.step(dt, cw)
+		t += dt
+		var x: float = b.center.x
+		if t90 < 0.0 and x >= 440.0:
+			t90 = t
+		over = maxf(over, x - 460.0)
+	var err: float = absf(b.center.x - 460.0)
+	b.free()
+	return Vector3(t90 if t90 >= 0.0 else 9.0, over, err)
+
+
+func _test_response() -> void:
+	var r := _step_response(1.0 / 60.0)
+	check(r.x <= 0.12, "follow_200px_fast", "90%% in %.3f s" % r.x)
+	check(r.y < 18.0, "follow_small_overshoot", "overshoot %.1f px" % r.y)
+	check(r.z < 3.0, "follow_settles", "final error %.1f px" % r.z)
+
+
+func _test_variable_dt() -> void:
+	var ref := _step_response(1.0 / 60.0)
+	for hz in [30, 60, 90, 120]:
+		var dt := 1.0 / float(hz)
+		var r := _step_response(dt)
+		check(absf(r.x - ref.x) <= 0.035 and r.y < 22.0 and r.z < 3.0, "dt_consistent_%dhz" % hz,
+			"90%% in %.3f s, overshoot %.1f px, err %.1f px" % [r.x, r.y, r.z])
+		# stability: zig-zag driving at this dt stays finite and roughly round
+		var b := make_blob(Vector2(360, 640))
+		var cw := world()
+		var worst := 0.0
+		var t := 0.0
+		while t < 3.0:
+			b.set_target(Vector2(360 + sin(t * 9.0) * 220.0, 640 + cos(t * 6.0) * 260.0))
+			b.step(dt, cw)
+			t += dt
+			worst = maxf(worst, max_spread(b) / b.radius)
+		check(finite_ok(b) and worst < 2.2, "dt_stable_%dhz" % hz, "max spread %.2f R" % worst)
+		b.free()
+	# huge frame hitch is clamped (no explosion)
+	var b2 := make_blob(Vector2(360, 640))
+	var cw2 := world()
+	b2.set_target(Vector2(600, 300))
+	b2.step(0.5, cw2)
+	b2.step(0.25, cw2)
+	check(finite_ok(b2) and max_spread(b2) / b2.radius < 2.2, "dt_hitch_clamped", "spread %.2f R" % (max_spread(b2) / b2.radius))
+	b2.free()
+
+
+func _test_dash() -> void:
+	var b := make_blob(Vector2(360, 900))
+	var cw := world()
+	var ended := [0]
+	b.dash_ended.connect(func(_p): ended[0] += 1)
+	for i in 20:
+		b.set_target(Vector2(360, 900))
+		b.step(1.0 / 60.0, cw)
+	b.dash(Vector2.UP)
+	check(b.is_dashing(), "dash_is_dashing")
+	var y0: float = b.center.y
+	var vmax := 0.0
+	var t := 0.0
+	while t < Tuning.DASH_TIME * 0.9:
+		b.set_target(Vector2(360, 900))   # stale finger target must not yank it back mid-dash
+		b.step(1.0 / 60.0, cw)
+		t += 1.0 / 60.0
+		vmax = maxf(vmax, -b.velocity.y)
+	check(vmax > Tuning.DASH_SPEED * 0.85, "dash_speed", "peak %.0f px/s (DASH_SPEED %.0f)" % [vmax, Tuning.DASH_SPEED])
+	for i in 30:
+		b.set_target(Vector2(360, 900))
+		b.step(1.0 / 60.0, cw)
+	var travel: float = y0 - b.center.y
+	check(not b.is_dashing() and ended[0] == 1, "dash_ends_once", "signals %d" % ended[0])
+	check(travel > Tuning.DASH_SPEED * Tuning.DASH_TIME * 0.6, "dash_displacement_kept",
+		"travel %.0f px (no yank-back to the stale target)" % travel)
+	# the caller re-bases its target on the blob: it follows normally again
+	var c: Vector2 = b.center
+	for i in 40:
+		b.set_target(c + Vector2(100, 0))
+		b.step(1.0 / 60.0, cw)
+	check(b.center.distance_to(c + Vector2(100, 0)) < 12.0, "dash_follow_after_rebase", "err %.1f px" % b.center.distance_to(c + Vector2(100, 0)))
+	check(finite_ok(b) and max_spread(b) / b.radius < 2.2, "dash_stable")
+	b.free()
+
+
+func _test_charge() -> void:
+	var b := make_blob(Vector2(360, 640))
+	var cw := world()
+	for i in 20:
+		b.set_target(Vector2(360, 640))
+		b.step(1.0 / 60.0, cw)
+	var h0: float = b.get_height()
+	b.set_charge(1.0)
+	var s1 := 0.0
+	for i in 4:
+		b.set_target(Vector2(360, 640))
+		b.step(1.0 / 60.0, cw)
+	s1 = b._charge_s
+	for i in 50:
+		b.set_target(Vector2(360, 640))
+		b.step(1.0 / 60.0, cw)
+	check(s1 > 0.05 and s1 < 0.9 and b._charge_s > 0.9, "charge_builds_smoothly", "after 4f %.2f, after 54f %.2f" % [s1, b._charge_s])
+	check(b.get_height() < h0 * 0.95, "charge_compresses", "height %.1f -> %.1f" % [h0, b.get_height()])
+	b.set_charge(0.0)
+	for i in 60:
+		b.set_target(Vector2(360, 640))
+		b.step(1.0 / 60.0, cw)
+	check(b._charge_s < 0.05 and absf(b.get_height() - h0) < h0 * 0.05, "charge_releases", "height %.1f" % b.get_height())
+	b.free()
+
+
+func _test_fever() -> void:
+	var b := make_blob(Vector2(360, 640))
+	var cw := world()
+	for i in 30:
+		b.set_target(Vector2(360, 640))
+		b.step(1.0 / 60.0, cw)
+	var a0: float = b.get_area()
+	b.set_fever(true)
+	for i in 90:
+		b.set_target(Vector2(360, 640))
+		b.step(1.0 / 60.0, cw)
+	check(b._fever_s > 0.9, "fever_on", "fever_s %.2f" % b._fever_s)
+	check(b.get_area() > a0 * 1.06, "fever_bigger", "area x%.3f" % (b.get_area() / a0))
+	b.set_fever(false)
+	for i in 90:
+		b.set_target(Vector2(360, 640))
+		b.step(1.0 / 60.0, cw)
+	check(b._fever_s < 0.1 and absf(b.get_area() / a0 - 1.0) < 0.04, "fever_off", "area x%.3f" % (b.get_area() / a0))
+	b.free()
+
+
+## Steps the blob and ticks its face like a frame would (face eases in _process).
+func _frames(b: Node2D, cw: CollisionWorld, n: int, tgt = null) -> void:
+	for i in n:
+		if tgt != null:
+			b.set_target(tgt)
+		b.step(1.0 / 60.0, cw)
+		b._process(1.0 / 60.0)
+
+
+func _test_react() -> void:
+	var b := make_blob(Vector2(360, 640))
+	root.add_child(b)
+	var cw := world()
+	var tg := Vector2(360, 640)
+	_frames(b, cw, 30, tg)
+	var face = b.get_node("Face")
+	var sc0: float = face._p[face.P_SCALE]
+	b.react("near_miss")
+	_frames(b, cw, 1, tg)
+	var sc1: float = face._p[face.P_SCALE]
+	_frames(b, cw, 9, tg)
+	var sc2: float = face._p[face.P_SCALE]
+	check(sc2 > sc0 * 1.1, "react_near_miss_eyes_pop", "eye scale %.2f -> %.2f" % [sc0, sc2])
+	check(sc1 < sc2, "react_blends_not_snaps", "1 frame %.2f, 10 frames %.2f" % [sc1, sc2])
+	check(face._p[face.X_SWEAT] > 0.3, "react_near_miss_sweat", "sweat %.2f" % face._p[face.X_SWEAT])
+	_frames(b, cw, 90, tg)
+	check(b._react == "" and absf(face._p[face.P_SCALE] - sc0) < 0.05, "react_expires", "eye scale %.2f" % face._p[face.P_SCALE])
+	var ok := true
+	for k in Blob.REACTIONS:
+		b.react(k)
+		check(b._react == k, "react_" + k)
+		_frames(b, cw, 20, tg)
+		ok = ok and finite_ok(b)
+	b.react("not_a_reaction")
+	check(b._react == "" or Blob.REACTIONS.has(b._react), "react_unknown_ignored")
+	_frames(b, cw, 120, tg)
+	check(ok and finite_ok(b) and max_spread(b) / b.radius < 1.6, "react_all_stable", "spread %.2f R" % (max_spread(b) / b.radius))
+	# celebrate hops (visual offset) and lands again
+	b.react("celebrate")
+	var hop := 0.0
+	for i in 80:
+		_frames(b, cw, 1, tg)
+		hop = maxf(hop, -b._hop_off)
+	check(hop > b.radius * 0.2 and absf(b._hop_off) < 1.0, "react_celebrate_hop", "peak %.1f px" % hop)
+	b.free()
+
+
+func _test_danger() -> void:
+	var b := make_blob(Vector2(360, 640))
+	root.add_child(b)
+	var cw := world()
+	var tg := Vector2(360, 640)
+	_frames(b, cw, 20, tg)
+	var face = b.get_node("Face")
+	var sc0: float = face._p[face.P_SCALE]
+	b.set_danger(1.0)
+	_frames(b, cw, 3, tg)
+	var mid: float = b._danger_s
+	_frames(b, cw, 60, tg)
+	check(mid > 0.02 and mid < 0.7 and b._danger_s > 0.9, "danger_gradual", "3f %.2f, 63f %.2f" % [mid, b._danger_s])
+	check(face._p[face.P_SCALE] > sc0 * 1.05 and face._p[face.P_SLOPE] < -0.1, "danger_eyes_widen_brows_worry",
+		"scale %.2f -> %.2f, slope %.2f" % [sc0, face._p[face.P_SCALE], face._p[face.P_SLOPE]])
+	b.set_danger(NAN)
+	_frames(b, cw, 90, tg)
+	check(b._danger_s < 0.1, "danger_nan_safe")
+	b.free()
+
+
+func _test_idle() -> void:
+	var b := make_blob(Vector2(360, 640))
+	root.add_child(b)
+	var cw := world()
+	b._rng.seed = 7      # deterministic idle choices
+	_frames(b, cw, 20, Vector2(360, 640))
+	b.release()
+	var acts := {}
+	var t := 0.0
+	var first := -1.0
+	while t < 16.0:
+		_frames(b, cw, 1)
+		t += 1.0 / 60.0
+		if b._idle_act != "":
+			acts[b._idle_act] = true
+			if first < 0.0:
+				first = t
+	check(first > 2.0 and first < 6.0, "idle_starts_after_2s", "first act at %.2f s" % first)
+	check(acts.size() >= 2, "idle_varied", str(acts.keys()))
+	check(finite_ok(b) and max_spread(b) / b.radius < 1.7, "idle_stable", "spread %.2f R" % (max_spread(b) / b.radius))
+	b.set_target(b.center)
+	_frames(b, cw, 2, b.center)
+	check(b._idle_act == "" and b._undriven == 0.0, "idle_stops_when_driven")
+	b.idle_life = false
+	b.release()
+	acts.clear()
+	t = 0.0
+	while t < 8.0:
+		_frames(b, cw, 1)
+		t += 1.0 / 60.0
+		if b._idle_act != "":
+			acts[b._idle_act] = true
+	check(acts.is_empty(), "idle_life_off")
+	b.free()
+
+
+# ---------------------------------------------------------------- rendered micro-benchmark
+# timeout 200 xvfb-run -a -s "-screen 0 720x1280x24" godot --path . --rendering-driver opengl3 --resolution 720x1280 --fixed-fps 60 -s res://tests/test_blob.gd
+
+const TrailScript := preload("res://scripts/blob/blob_trail.gd")
+
+
+func _bench_render() -> void:
+	var bg := ColorRect.new()
+	bg.color = Color("fde6f1")
+	bg.size = Vector2(720, 1280)
+	root.add_child(bg)
+	var base := await _measure_frames(60, [], null)
+	print("BENCH base (background only): drawcalls=%.1f" % base.x)
+	for q in [2, 0]:
+		Tuning.quality = q
+		for style in ["goo", "sparkle"]:
+			for eyes in ["classic", "sparkle"]:
+				for split in [false, true]:
+					var trail: Node2D = TrailScript.new()
+					root.add_child(trail)
+					var blobs: Array = []
+					var nb := 2 if split else 1
+					for k in nb:
+						var b: Node2D = BlobScript.new()
+						root.add_child(b)
+						var r := Tuning.BLOB_RADIUS * (Tuning.SPLIT_RADIUS_FACTOR if split else 1.0)
+						b.init_blob(Vector2(360 + (k * 2 - 1) * 160 * int(split), 800), r, "x", eyes)
+						b.set_skin_data({"base": Color("ff7eb6"), "secondary": Color("ffd1e6"), "pattern": "gradient", "gloss": 0.85, "translucency": 0.3, "glow": 0.6})
+						blobs.append(b)
+					trail.setup(style, Color("ff7eb6"))
+					trail.drift = Vector2(0, 300)
+					var r2 := await _measure_frames(150, blobs, trail)
+					print("BENCH q=%d trail=%-8s eyes=%-8s %s: blob+trail drawcalls=%.1f  process=%.3fms  frame(wall)=%.2fms" % [q, style, eyes, "split " if split else "single", r2.x - base.x, r2.y, r2.z])
+					for b in blobs:
+						b.queue_free()
+					trail.queue_free()
+					await process_frame
+	Tuning.quality = 2
+
+
+## Returns (avg draw calls, avg process ms, avg wall ms) over the last 2/3 of n frames.
+func _measure_frames(n: int, blobs: Array, trail: Node2D) -> Vector3:
+	var cw := CollisionWorld.new()
+	cw.bounds = Rect2(0, 0, 720, 1280)
+	var dc := 0.0
+	var pr := 0.0
+	var wall := 0.0
+	var cnt := 0
+	var t := 0.0
+	var last := Time.get_ticks_usec()
+	for f in n:
+		t += 1.0 / 60.0
+		for k in blobs.size():
+			var b: Node2D = blobs[k]
+			var home := Vector2(360 + (k * 2 - 1) * 160 * int(blobs.size() > 1), 800)
+			b.set_target(home + Vector2(sin(t * 2.6) * 120.0, cos(t * 1.9) * 160.0))
+			b.step(1.0 / 60.0, cw)
+			trail.feed(b.center, b.radius, b.velocity, 1.0 / 60.0, k)
+		await process_frame
+		var now := Time.get_ticks_usec()
+		if f >= n / 3:
+			dc += Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)
+			pr += Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0
+			wall += (now - last) / 1000.0
+			cnt += 1
+		last = now
+	return Vector3(dc / cnt, pr / cnt, wall / cnt)

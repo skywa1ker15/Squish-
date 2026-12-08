@@ -3,10 +3,14 @@ extends Node2D
 ## Trail renderer following one or more blobs. Draws in screen space (keep this node at its parent's origin).
 ## Styles: goo, sparkle, bubbles, rainbow, flame, stars, hearts, neon, snow, pixel.
 ## Ribbons (goo / rainbow / neon / flame glow) are built from a short position history per slot; everything
-## else uses one pooled particle buffer. Up to 2 slots (split halves). Trail points drift with `drift` so the
+## else uses one pooled particle buffer. Up to 2 slots (split halves).
+## Rendering: everything (ribbons of both slots + all particles) goes into ONE triangle batch with the shared
+## sprite atlas -> 1 draw call, plus 1 additive glow draw for glowy styles (skipped at Tuning.quality 0).
+## Emission scales with Tuning.quality; nothing is redrawn while the trail is empty. Trail points drift with `drift` so the
 ## trail stays "in the world" while it scrolls: the game should set drift = Vector2(0, scroll_speed).
 
 const Art := preload("res://scripts/blob/blob_art.gd")
+const BatchScript := preload("res://scripts/blob/blob_batch.gd")
 
 const STYLES := ["goo", "sparkle", "bubbles", "rainbow", "flame", "stars", "hearts", "neon", "snow", "pixel"]
 const MAX_PARTICLES := 170
@@ -39,11 +43,13 @@ var _next := 0
 var _live := 0
 
 var _slots: Array = []
+var _batch: BatchScript
+var _gbatch: BatchScript
+var _drawn := false                           ## something was drawn last frame (needs one clearing redraw)
+var _add_drawn := false
 
-# scratch buffers for ribbons
-var _rb_pts := PackedVector2Array()
-var _rb_cols := PackedColorArray()
-var _rb_idx := PackedInt32Array()
+static var prof_draw_us := 0                  ## accumulated CPU time spent building trail batches (profiling)
+
 
 
 class Slot:
@@ -82,6 +88,8 @@ func _init() -> void:
 	_add.show_behind_parent = false
 	_add.draw.connect(_draw_glow)
 	add_child(_add)
+	_batch = BatchScript.new()
+	_gbatch = BatchScript.new()
 	_resolve_colors()
 
 
@@ -175,7 +183,8 @@ func feed(pos: Vector2, radius: float, velocity: Vector2, dt: float, slot: int =
 			s.ages.resize(RIBBON_MAX)
 	var rel := velocity - drift
 	var spd := rel.length()
-	var rate := _rate() * intensity * (0.35 + clampf(spd / 650.0, 0.0, 1.6))
+	var qk := 1.0 if Tuning.quality >= 2 else (0.75 if Tuning.quality == 1 else 0.5)
+	var rate := _rate() * intensity * qk * (0.35 + clampf(spd / 650.0, 0.0, 1.6))
 	s.emit += rate * maxf(dt, 0.0)
 	var guard := 0
 	while s.emit >= 1.0 and guard < 12:
@@ -332,28 +341,30 @@ func get_live_particles() -> int:
 	return _live
 
 
-# ---------------------------------------------------------------- drawing
+# ---------------------------------------------------------------- drawing (one batch, one draw call)
 
 func _draw() -> void:
-	var ci := get_canvas_item()
+	var t0 := Time.get_ticks_usec()
+	var b := _batch
+	b.begin()
 	for s in _slots:
 		match trail_id:
 			"goo":
-				_ribbon(ci, s, 1.25, _col(0).darkened(0.08), 0.8, 0.0)
-				_ribbon(ci, s, 0.85, _col(0), 0.75, 0.0)
-				_ribbon(ci, s, 0.28, _col(1), 0.6, -0.3)
+				_ribbon(b, s, 1.25, _col(0).darkened(0.08), 0.8, 0.0)
+				_ribbon(b, s, 0.85, _col(0), 0.75, 0.0)
+				_ribbon(b, s, 0.28, _col(1), 0.6, -0.3)
 			"rainbow":
 				var nb := _cols.size()
 				for k in nb:
 					var off := (float(k) - (nb - 1) * 0.5) / float(nb) * 1.5
-					_ribbon(ci, s, 1.5 / float(nb) * 1.08, _col(k), 0.95, off, true)
+					_ribbon(b, s, 1.5 / float(nb) * 1.08, _col(k), 0.95, off, true)
 			"neon":
-				_ribbon(ci, s, 0.95, _neon_col(0.0), 0.35, 0.0)
-				_ribbon(ci, s, 0.5, _neon_col(0.0), 0.9, 0.0)
-				_ribbon(ci, s, 0.17, Color(1, 1, 1), 1.0, 0.0)
+				_ribbon(b, s, 0.95, _neon_col(0.0), 0.35, 0.0)
+				_ribbon(b, s, 0.5, _neon_col(0.0), 0.9, 0.0)
+				_ribbon(b, s, 0.17, Color(1, 1, 1), 1.0, 0.0)
 			"flame":
-				_ribbon(ci, s, 0.95, _col(2), 0.4, 0.0)
-				_ribbon(ci, s, 0.5, _col(1), 0.55, 0.0)
+				_ribbon(b, s, 0.95, _col(2), 0.4, 0.0)
+				_ribbon(b, s, 0.5, _col(1), 0.55, 0.0)
 	for i in MAX_PARTICLES:
 		if _pl[i] <= 0.0:
 			continue
@@ -365,67 +376,88 @@ func _draw() -> void:
 		match k:
 			K.DROP:
 				var s1 := sz * (1.0 - t * 0.7)
-				Art.stamp(self, "disc", p, Vector2(s1, s1 * 1.15) * 2.0, Color(c, 0.85 * (1.0 - t * t)))
-				Art.stamp(self, "disc", p + Vector2(-s1 * 0.3, -s1 * 0.35), Vector2.ONE * s1 * 0.7, Color(1, 1, 1, 0.55 * (1.0 - t)))
+				b.sprite_at(Art.A_DISC, p, Vector2(s1, s1 * 1.15) * 2.0, Color(c, 0.85 * (1.0 - t * t)))
+				b.sprite_at(Art.A_DISC, p + Vector2(-s1 * 0.3, -s1 * 0.35), Vector2.ONE * s1 * 0.7, Color(1, 1, 1, 0.55 * (1.0 - t)))
 			K.SOFT:
 				var grow := 0.6 + 0.6 * sin(minf(t * 1.6, 1.0) * PI * 0.5) - t * 0.5
-				Art.stamp(self, "soft", p, Vector2.ONE * sz * 2.0 * grow, Color(c, 0.9 * (1.0 - t)))
+				b.sprite_at(Art.A_SOFT, p, Vector2.ONE * sz * 2.0 * grow, Color(c, 0.9 * (1.0 - t)))
 			K.EMBER:
-				Art.stamp(self, "disc", p, Vector2.ONE * 4.0, Color(_col(0), 1.0 - t))
+				b.sprite_at(Art.A_DISC, p, Vector2.ONE * 4.0, Color(_col(0), 1.0 - t))
 			K.TWINKLE:
 				var pulse := sin(t * PI) * (0.8 + 0.2 * sin(_time * 18.0 + _pw[i]))
-				Art.stamp(self, "twinkle", p, Vector2.ONE * sz * pulse, Color(c, 0.95), _pr[i] * 0.2)
+				_rot_sprite(b, Art.A_TWINKLE, p, sz * pulse, _pr[i] * 0.2, Color(c, 0.95))
 			K.BUBBLE:
 				var pop := 1.0 + (maxf(t - 0.85, 0.0) / 0.15) * 0.5
 				var a := 0.9 if t < 0.85 else (1.0 - (t - 0.85) / 0.15)
 				var s2 := sz * minf(1.0, t * 6.0) * pop
-				Art.stamp(self, "bubble", p, Vector2.ONE * s2, Color(c, a))
+				b.sprite_at(Art.A_BUBBLE, p, Vector2.ONE * s2, Color(c, a))
 			K.STAR:
 				var s3 := sz * (minf(1.0, t * 8.0) * (1.0 - t * t * 0.8))
-				Art.stamp(self, "star", p + Vector2(1.2, 1.8), Vector2.ONE * s3, Color(0.4, 0.2, 0.0, 0.18 * (1.0 - t)), _pr[i])
-				Art.stamp(self, "star", p, Vector2.ONE * s3, Color(c, 1.0 - t * t), _pr[i])
+				_rot_sprite(b, Art.A_STAR, p + Vector2(1.2, 1.8), s3, _pr[i], Color(0.4, 0.2, 0.0, 0.18 * (1.0 - t)))
+				_rot_sprite(b, Art.A_STAR, p, s3, _pr[i], Color(c, 1.0 - t * t))
 			K.HEART:
 				var pop2 := minf(1.0, t * 7.0)
 				var s4 := sz * (pop2 * (1.0 + 0.25 * sin(pop2 * PI))) * (1.0 - t * 0.3)
 				var wob := sin(_time * 4.0 + _pw[i]) * 0.25
-				Art.stamp(self, "heart", p + Vector2(1.0, 1.6), Vector2.ONE * s4, Color(0.45, 0.05, 0.2, 0.2 * (1.0 - t)), _pr[i] + wob)
-				Art.stamp(self, "heart", p, Vector2.ONE * s4, Color(c, 1.0 - t * t), _pr[i] + wob)
-				Art.stamp(self, "disc", p + Vector2(-s4 * 0.17, -s4 * 0.12).rotated(_pr[i] + wob), Vector2.ONE * s4 * 0.18, Color(1, 1, 1, 0.75 * (1.0 - t)))
+				_rot_sprite(b, Art.A_HEART, p + Vector2(1.0, 1.6), s4, _pr[i] + wob, Color(0.45, 0.05, 0.2, 0.2 * (1.0 - t)))
+				_rot_sprite(b, Art.A_HEART, p, s4, _pr[i] + wob, Color(c, 1.0 - t * t))
+				b.sprite_at(Art.A_DISC, p + Vector2(-s4 * 0.17, -s4 * 0.12).rotated(_pr[i] + wob), Vector2.ONE * s4 * 0.18, Color(1, 1, 1, 0.75 * (1.0 - t)))
 			K.FLAKE:
 				var s5 := sz * minf(1.0, t * 5.0)
-				Art.stamp(self, "flake", p + Vector2(1.0, 1.5), Vector2.ONE * s5, Color(0.2, 0.35, 0.6, 0.28 * (1.0 - t * t)), _pr[i])
-				Art.stamp(self, "flake", p, Vector2.ONE * s5, Color(c, 0.95 * (1.0 - t * t)), _pr[i])
+				_rot_sprite(b, Art.A_FLAKE, p + Vector2(1.0, 1.5), s5, _pr[i], Color(0.2, 0.35, 0.6, 0.28 * (1.0 - t * t)))
+				_rot_sprite(b, Art.A_FLAKE, p, s5, _pr[i], Color(c, 0.95 * (1.0 - t * t)))
 			K.PIXEL:
 				var g := 6.0
 				var q := (p / g).floor() * g
 				var steps := 1.0 - floorf(t * 4.0) / 4.0
 				var e := sz * (1.0 if t < 0.5 else 0.75)
-				draw_rect(Rect2(q - Vector2(e, e) * 0.5, Vector2(e, e)), Color(c, steps))
-				draw_rect(Rect2(q - Vector2(e, e) * 0.5, Vector2(e * 0.4, e * 0.4)), Color(1, 1, 1, steps * 0.45))
+				var o := q - Vector2(e, e) * 0.5
+				b.quad(o, o + Vector2(e, 0), o + Vector2(e, e), o + Vector2(0, e), Color(c, steps))
+				var e2 := e * 0.4
+				b.quad(o, o + Vector2(e2, 0), o + Vector2(e2, e2), o + Vector2(0, e2), Color(1, 1, 1, steps * 0.45))
+	b.flush(get_canvas_item())
+	prof_draw_us += Time.get_ticks_usec() - t0
+
+
+func _rot_sprite(b: BatchScript, kind: int, p: Vector2, size: float, rot: float, col: Color) -> void:
+	var h := size * 0.5
+	var hx := Vector2(cos(rot), sin(rot)) * h
+	b.sprite(kind, p, hx, Vector2(-hx.y, hx.x), col)
+
+
+func _glow_enabled() -> bool:
+	return Tuning.quality > 0 and (trail_id == "sparkle" or trail_id == "flame" or trail_id == "neon" or trail_id == "rainbow")
 
 
 func _draw_glow() -> void:
-	var ci := _add.get_canvas_item()
+	if not _glow_enabled():
+		return
+	_add_drawn = true
+	var t0 := Time.get_ticks_usec()
+	var b := _gbatch
+	b.begin()
+	var qa := 1.0 if Tuning.quality >= 2 else 0.75
 	for s in _slots:
 		match trail_id:
 			"neon":
-				_ribbon(ci, s, 1.8, _neon_col(0.0), 0.3, 0.0)
+				_ribbon(b, s, 1.8, _neon_col(0.0), 0.3 * qa, 0.0)
 			"flame":
-				_ribbon(ci, s, 1.0, _col(2), 0.14, 0.0)
-	if trail_id == "sparkle" or trail_id == "flame" or trail_id == "neon" or trail_id == "rainbow":
-		for i in MAX_PARTICLES:
-			if _pl[i] <= 0.0:
-				continue
-			var k := _pk[i]
-			if k != K.TWINKLE and k != K.SOFT and k != K.EMBER:
-				continue
-			var t := 1.0 - _pl[i] / _pm[i]
-			var c := _pc[i]
-			var sz := _ps[i] * (1.6 if k == K.TWINKLE else 1.3)
-			var a := (1.0 - t) * (0.24 if k != K.EMBER else 0.45)
-			if trail_id == "flame":
-				a *= 0.6
-			_add.draw_texture_rect(Art.tex("soft"), Rect2(_pp[i] - Vector2(sz, sz), Vector2(sz, sz) * 2.0), false, Color(c, a))
+				_ribbon(b, s, 1.0, _col(2), 0.14 * qa, 0.0)
+	for i in MAX_PARTICLES:
+		if _pl[i] <= 0.0:
+			continue
+		var k := _pk[i]
+		if k != K.TWINKLE and k != K.SOFT and k != K.EMBER:
+			continue
+		var t := 1.0 - _pl[i] / _pm[i]
+		var c := _pc[i]
+		var sz := _ps[i] * (1.6 if k == K.TWINKLE else 1.3)
+		var a := (1.0 - t) * (0.24 if k != K.EMBER else 0.45) * qa
+		if trail_id == "flame":
+			a *= 0.6
+		b.sprite_at(Art.A_SOFT, _pp[i], Vector2(sz, sz) * 2.0, Color(c, a))
+	b.flush(_add.get_canvas_item())
+	prof_draw_us += Time.get_ticks_usec() - t0
 
 
 func _neon_col(off: float) -> Color:
@@ -435,59 +467,69 @@ func _neon_col(off: float) -> Color:
 	return _col(i).lerp(_col(i + 1), x - float(i))
 
 
-## Tapered ribbon along the slot history. width_k = fraction of blob radius; offset_k shifts it sideways.
-func _ribbon(ci: RID, s: Slot, width_k: float, col: Color, alpha: float, offset_k: float, wave: bool = false) -> void:
+## Tapered ribbon along the slot history into the batch. width_k = fraction of blob radius; offset_k shifts it sideways.
+func _ribbon(b: BatchScript, s: Slot, width_k: float, col: Color, alpha: float, offset_k: float, wave: bool = false) -> void:
 	var n: int = s.pts.size()
 	var attached := s.seen < 0.12
 	var count := n + (1 if attached else 0)
 	if count < 2:
 		return
-	_rb_pts.resize(count * 2)
-	_rb_cols.resize(count * 2)
+	b.need(count * 2, (count - 1) * 6)
+	var bp := b.pts
+	var bc := b.cols
+	var bu := b.uvs
+	var wh := b.white
+	var v0 := b.nv
 	var r := s.r
 	var prev_nrm := Vector2.ZERO
+	var spts := s.pts
+	var sag := s.ages
+	var fc := float(count)
 	for k in count:
 		var p: Vector2
 		var age: float
-		if attached:
-			p = s.head if k == 0 else s.pts[k - 1]
-			age = 0.0 if k == 0 else s.ages[k - 1]
-		else:
-			p = s.pts[k]
-			age = s.ages[k]
 		var q_prev: Vector2
 		var q_next: Vector2
 		if attached:
-			q_prev = s.head if k <= 1 else s.pts[k - 2]
-			q_next = s.pts[mini(k, n - 1)]
+			p = s.head if k == 0 else spts[k - 1]
+			age = 0.0 if k == 0 else sag[k - 1]
+			q_prev = s.head if k <= 1 else spts[k - 2]
+			q_next = spts[mini(k, n - 1)]
 		else:
-			q_prev = s.pts[maxi(k - 1, 0)]
-			q_next = s.pts[mini(k + 1, n - 1)]
+			p = spts[k]
+			age = sag[k]
+			q_prev = spts[maxi(k - 1, 0)]
+			q_next = spts[mini(k + 1, n - 1)]
 		var dir := q_prev - q_next
-		var nrm := Vector2(-dir.y, dir.x).normalized() if dir.length_squared() > 0.01 else prev_nrm
+		var dl := dir.length()
+		var nrm := Vector2(-dir.y, dir.x) / dl if dl > 0.1 else prev_nrm
 		if nrm == Vector2.ZERO:
 			nrm = Vector2.RIGHT
 		prev_nrm = nrm
 		var u := clampf(age / RIBBON_LIFE, 0.0, 1.0)
-		var taper := pow(1.0 - u, 0.8) * (1.0 - 0.35 * float(k) / float(count))
+		var taper := pow(1.0 - u, 0.8) * (1.0 - 0.35 * float(k) / fc)
 		var w := r * width_k * 0.5 * taper
 		var center := p + nrm * (r * offset_k * 0.5 * taper)
 		if wave:
 			center += nrm * sin(_time * 10.0 - float(k) * 0.7) * r * 0.06 * u
-		var c := col
-		c.a = alpha * (1.0 - u * u)
-		_rb_pts[k * 2] = center + nrm * w
-		_rb_pts[k * 2 + 1] = center - nrm * w
-		_rb_cols[k * 2] = c
-		_rb_cols[k * 2 + 1] = c
-	var tris := (count - 1) * 6
-	_rb_idx.resize(tris)
+		var c := Color(col.r, col.g, col.b, col.a * alpha * (1.0 - u * u))
+		var v := v0 + k * 2
+		bp[v] = center + nrm * w
+		bp[v + 1] = center - nrm * w
+		bc[v] = c
+		bc[v + 1] = c
+		bu[v] = wh
+		bu[v + 1] = wh
+	var bi := b.idx
+	var w2 := b.ni
 	for k in count - 1:
-		var a := k * 2
-		_rb_idx[k * 6] = a
-		_rb_idx[k * 6 + 1] = a + 1
-		_rb_idx[k * 6 + 2] = a + 2
-		_rb_idx[k * 6 + 3] = a + 1
-		_rb_idx[k * 6 + 4] = a + 3
-		_rb_idx[k * 6 + 5] = a + 2
-	RenderingServer.canvas_item_add_triangle_array(ci, _rb_idx, _rb_pts, _rb_cols)
+		var a := v0 + k * 2
+		bi[w2] = a
+		bi[w2 + 1] = a + 1
+		bi[w2 + 2] = a + 2
+		bi[w2 + 3] = a + 1
+		bi[w2 + 4] = a + 3
+		bi[w2 + 5] = a + 2
+		w2 += 6
+	b.nv = v0 + count * 2
+	b.ni = w2

@@ -1,28 +1,36 @@
 class_name Blob
 extends Node2D
-## Soft-body jelly blob: simulation + rendering + face.
+## Soft-body jelly blob: simulation + personality + rendering.
 ## Node stays at the origin of its parent (screen space); `points` are absolute screen coords.
 ##
 ## Simulation: `point_count` perimeter particles + one heavier centre particle.
-##   - radial "shape" springs: vector springs from the centre particle to each point's rest offset
-##     (rotated by a clamped shape-matching angle) -> elastic recovery, upright tendency
-##   - edge springs between neighbours, area pressure (volume preservation)
-##   - drive: spring-damper toward `target` on the whole body with extra pull on the front-facing points
-##     (stretch toward motion, squash on braking), back points lag (secondary wobble)
-##   - substepped semi-implicit Euler, collisions are position projections with restitution/friction.
-## Rendering: Blob draws shadow / aura; child "Body" draws the Catmull-Rom smoothed jelly mesh with
-## jelly.gdshader; child "Face" (unshaded) draws the outline, face and shield.
+##   - radial "shape" springs toward the (animated) rest shape, rotated by a clamped shape-matching angle,
+##     edge springs, bending, area pressure; substepped semi-implicit Euler (sub-dt <= 1/120 s at any frame rate)
+##   - drive: the target is followed by a critically-damped "anchor" (exact, dt independent) and the body tracks
+##     anchor + knock-offset with a stiff PD -> crisp position response (~0.09 s for a 200 px move); the jelly lag
+##     lives in the outline (front/back pull, rest-shape stretch, deformation spring), not in the position.
+##     External impulses go into a soft "knock" offset so bounces / knockbacks read while driven.
+##     Push force into a touched surface is limited (MAX_DRIVE_ACC) so the drive can't force the body through slots.
+##   - personality: squash/stretch deformation spring (impacts, anticipation, landing), velocity stretch, dash,
+##     charge, fever, danger, reactions and idle life (see react()).
+## Rendering: ONE draw call per blob. The child "Body" canvas item submits a single triangle array (jelly shader)
+## containing shadow, glow aura, shield halo, jelly body, outline, face and extras: atlas vertices are flagged by
+## UV.x >= 2 and shaded as plain textured/coloured geometry by jelly.gdshader. The "Face" child only holds the
+## face state/animation and writes into that batch.
 
 const Art := preload("res://scripts/blob/blob_art.gd")
 const FaceScript := preload("res://scripts/blob/blob_face.gd")
+const BatchScript := preload("res://scripts/blob/blob_batch.gd")
 const JellyShader := preload("res://assets/shaders/jelly.gdshader")
 
 signal impact(strength: float, pos: Vector2, normal: Vector2)  ## notable collision (speed px/s) for sfx/fx
 signal death_finished                                         ## after play_death() animation
+signal dash_ended(pos: Vector2)                               ## the dash burst finished (blob re-anchored here)
 
 const PATTERNS := ["solid", "gradient", "stripes", "dots", "stars", "swirl", "galaxy", "rainbow", "marble",
 	"checker", "hearts", "lava", "glitter"]
 const EXPRESSIONS := ["idle", "happy", "excited", "squint", "surprised", "hurt", "dizzy", "sleepy", "determined"]
+const REACTIONS := ["near_miss", "nervous", "relief", "celebrate", "bored", "charge"]
 
 # --- simulation constants (per unit mass, px & seconds) ---
 const K_SHAPE := 620.0          ## radial vector spring stiffness
@@ -33,11 +41,17 @@ const K_PRESSURE := 820.0       ## area pressure
 const K_BEND := 260.0           ## bending (Laplacian) stiffness: smooth silhouette, no ragged ripples
 const C_BEND := 9.0             ## Laplacian velocity damping: kills high-frequency modes, keeps the big wobble
 const CENTER_MASS := 3.0        ## centre particle mass (perimeter points have mass 1)
-const K_DRIVE := 250.0          ## driven: target spring
-const C_DRIVE := 23.0           ## driven: damping on body velocity
-const FRONT_PULL := 0.5         ## extra drive weight on the points facing the target
+const K_DRIVE := 3000.0         ## driven: PD stiffness toward the anchor
+const C_DRIVE := 105.0          ## driven: PD damping (critical for K_DRIVE)
+const DRIVE_W := 44.0           ## anchor: critically-damped follow rate of the target (1/s)
+const DRIVE_ACC_MAX := 110000.0 ## free-space drive acceleration cap
+const FRONT_PULL := 0.5         ## extra drive weight on the points facing the drive acceleration
 const BACK_PULL := 0.32         ## reduced drive weight on the trailing points
-const MAX_DRIVE_ACC := 14000.0
+const DEF_ACC := 14000.0        ## acceleration budget of the front/back deformation pull
+const MAX_DRIVE_ACC := 14000.0  ## max drive push into a touched surface (slot / wall / crusher)
+const CONTACT_ACC_MAX := 30000.0 ## drive acceleration cap while touching a surface
+const KNOCK_K := 100.0          ## knock offset spring (bounces / knockback while driven)
+const KNOCK_C := 12.0
 const DRAG_RELEASED := 1.6      ## released body drag (1/s)
 const REL_DAMP := 1.4           ## damping of internal relative motion (1/s)
 const MAX_ROT := 0.34           ## max shape rotation (rad)
@@ -48,6 +62,9 @@ const IMPACT_MIN := 220.0
 const IMPACT_COOLDOWN := 0.08
 const SUBDIV := 3               ## Catmull-Rom subdivisions per perimeter segment
 const DEATH_TIME := 0.7
+const DQ_W := 17.0              ## squash/stretch deformation spring rate (rad/s)
+const DQ_Z := 0.2               ## its damping ratio (low: jiggle overshoot)
+const IDLE_AFTER := 2.0         ## idle personality starts after this long without being driven
 
 var radius := Tuning.BLOB_RADIUS          ## rest radius
 var skin_id := "classic"
@@ -67,13 +84,14 @@ var dead := false
 
 # --- extra public configuration ---
 var point_count := Tuning.BLOB_POINTS     ## set before init_blob() (previews use fewer points)
-var substeps := 0                         ## 0 = automatic (3 at 60 fps); >0 = cheaper minimum (sub-dt kept <= 1/115 s)
+var substeps := 0                         ## 0 = automatic (sub-dt <= 1/120 s); >0 = minimum count (sub-dt <= 1/115 s)
 var top_margin_frac := Tuning.TOP_MARGIN_FRAC
 var draw_shadow := true
 var skin_data: Dictionary = {}            ## explicit skin override (see set_skin_data)
 var squeeze_pop := true                   ## small upward elastic pop when squeeze is released
 var floor_y := INF                        ## optional cheap floor plane (screen y), used by previews
 var subdiv := SUBDIV                      ## Catmull-Rom subdivisions per segment (set before init_blob)
+var idle_life := true                     ## idle personality (look around, bounce, yawn, wiggle) when undriven
 
 # --- simulation state ---
 var _vel := PackedVector2Array()
@@ -107,6 +125,46 @@ var _death_emitted := false
 var _last_good := Vector2.ZERO
 var _last_step_ms := 0
 var _idle_cw: CollisionWorld = null
+# drive
+var _drive_on := false
+var _anchor := Vector2.ZERO
+var _anchor_v := Vector2.ZERO
+var _knock := Vector2.ZERO
+var _knock_v := Vector2.ZERO
+var _tshift := Vector2.ZERO               ## target offset after a dash (until the game re-anchors its target)
+var _cn := Vector2.ZERO                   ## contact normal sum of the last substep (limits the drive push)
+var _ant_cd := 0.0
+# deformation spring (squash > 0 along _dq_axis)
+var _dq := 0.0
+var _dqv := 0.0
+var _dq_axis := Vector2.UP
+var _stretch := 0.0                       ## smoothed velocity stretch
+var _stretch_axis := Vector2.UP
+# personality
+var _danger := 0.0                        ## target from set_danger()
+var _danger_s := 0.0
+var _charge := 0.0
+var _charge_s := 0.0
+var _fever := false
+var _fever_s := 0.0
+var _dash_t := -1.0
+var _dash_dir := Vector2.UP
+var _dash_snap := 0.0                     ## post-dash snap-back window
+var _react := ""
+var _react_t := 0.0
+var _react_dur := 0.0
+var _undriven := 0.0
+var _idle_act := ""
+var _idle_act_t := 0.0
+var _idle_cd := 1.0
+var _hop_t := -1.0
+var _hop_dur := 0.3
+var _hop_h := 0.0
+var _hops_left := 0
+var _hop_off := 0.0
+var _shiver := 0.0
+var _wiggle := 0.0
+var _rng := RandomNumberGenerator.new()
 
 # --- presentation state ---
 var _base_expr := "idle"
@@ -120,36 +178,42 @@ var _base_col := Color("ff7eb6")
 var _sec_col := Color("ffd1e6")
 var _glow := 0.0
 var _outline_col := Color("a8346a")
+var _outline_drawn := Color(0, 0, 0, 0)
 var _mat: ShaderMaterial
 var _body: Node2D
 var _face: FaceScript
+var _batch: BatchScript
+var _render_off := Vector2.ZERO
 
 # --- render mesh ---
-var _outline := PackedVector2Array()      ## smoothed outline, local coords
-var _mesh_pts := PackedVector2Array()
-var _mesh_uvs := PackedVector2Array()
-var _mesh_cols := PackedColorArray()
-var _mesh_idx := PackedInt32Array()
-var _outline_uv := PackedVector2Array()
+var _outline := PackedVector2Array()      ## smoothed outline, local coords (incl. render offset)
+var _onrm := PackedVector2Array()         ## outline normals
 var _cr_w := PackedFloat32Array()         ## Catmull-Rom weights, 4 per subdivision
-var _soft_pts := PackedVector2Array()
-var _soft_cols := PackedColorArray()
-var _soft_idx := PackedInt32Array()
-var _soft_n := -1
+var _body_uv := PackedVector2Array()
+var _v_shadow := 0
+var _v_glow := 0
+var _v_shield := 0
+var _v_body := 0
+var _v_line := 0
+var _glow_live := true
+var _shield_live := true
 
 
 func _init() -> void:
+	_rng.randomize()
 	_time_offset = randf() * 100.0
 	_mat = ShaderMaterial.new()
 	_mat.shader = JellyShader
 	_body = Node2D.new()
 	_body.name = "Body"
 	_body.material = _mat
+	_body.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 	_body.draw.connect(_draw_body)
 	add_child(_body)
 	_face = FaceScript.new()
 	_face.name = "Face"
 	add_child(_face)
+	_batch = BatchScript.new(Vector2(2.0, 0.0))
 	_alloc()
 	_apply_skin()
 	teleport(Vector2.ZERO)
@@ -170,6 +234,13 @@ func init_blob(pos: Vector2, p_radius: float, p_skin: String, p_eyes: String) ->
 	_spawn_t = -1.0
 	squeeze = 0.0
 	squeeze_input = false
+	_dash_t = -1.0
+	_dash_snap = 0.0
+	_dq = 0.0
+	_dqv = 0.0
+	_hop_t = -1.0
+	_hops_left = 0
+	_react = ""
 	_alloc()
 	_apply_skin()
 	teleport(pos)
@@ -202,12 +273,92 @@ func get_secondary_color() -> Color:
 
 
 func set_target(p: Vector2) -> void:
+	if _tshift != Vector2.ZERO:
+		# after a dash the body was re-anchored: keep the offset until the caller re-bases its own target
+		# (a target closer to the body than the shifted one means it already did)
+		if p.distance_squared_to(center) < (p + _tshift).distance_squared_to(center):
+			_tshift = Vector2.ZERO
 	target = p
 	driven = true
 
 
 func release() -> void:
 	driven = false
+
+
+# ---------------------------------------------------------------- personality API
+
+## Short reaction: near_miss | nervous | relief | celebrate | bored | charge.
+func react(kind: String) -> void:
+	if dead or not REACTIONS.has(kind):
+		return
+	_react = kind
+	_react_t = 0.0
+	match kind:
+		"near_miss":
+			_react_dur = 0.8
+			_shiver = maxf(_shiver, 1.0)
+			_squash(Vector2.UP, -0.12)
+		"nervous":
+			_react_dur = 1.2
+			_shiver = maxf(_shiver, 0.6)
+		"relief":
+			_react_dur = 1.0
+			_squash(Vector2.UP, 0.2)
+		"celebrate":
+			_react_dur = 1.15
+			_start_hop(radius * 0.42, 0.3, 2)
+		"bored":
+			_react_dur = 1.7
+			_squash(Vector2.UP, 0.1)
+		"charge":
+			_react_dur = 0.5
+			_squash(Vector2.UP, 0.16)
+	_face.on_react(kind)
+
+
+## Dash charge visuals 0..1: body compresses, quivers and a glowing core builds up.
+func set_charge(v: float) -> void:
+	_charge = clampf(v, 0.0, 1.0)
+
+
+## Instant velocity burst along dir (DASH_SPEED for DASH_TIME), long stretch, then a snap-back wobble.
+func dash(dir: Vector2) -> void:
+	if dead:
+		return
+	if dir.length_squared() < 0.0001 or not dir.is_finite():
+		dir = Vector2.UP
+	dir = dir.normalized()
+	_dash_dir = dir
+	_dash_t = 0.0
+	_dash_snap = 0.0
+	_charge = 0.0
+	var v := dir * Tuning.DASH_SPEED
+	for i in point_count:
+		var d := _vel[i] - velocity
+		_vel[i] = v + d * 0.3
+	_cvel = v
+	velocity = v
+	_knock = Vector2.ZERO
+	_knock_v = Vector2.ZERO
+	_squash(dir, -0.18)
+	_face.on_react("dash")
+
+
+func is_dashing() -> bool:
+	return _dash_t >= 0.0
+
+
+## Fever: golden glossy shimmer, slightly bigger body, confident grin.
+func set_fever(on: bool) -> void:
+	if on and not _fever:
+		_squash(Vector2.UP, 0.22)
+	_fever = on
+
+
+## Hazard proximity 0 (safe) .. 1 (touching): eyes widen / brows worry gradually.
+func set_danger(d01: float) -> void:
+	_danger = clampf(d01, 0.0, 1.0) if is_finite(d01) else 0.0
 
 
 # ---------------------------------------------------------------- simulation
@@ -236,10 +387,11 @@ func _alloc() -> void:
 
 
 ## Simulate dt seconds (internally substepped) against cw.solids / cw.bouncers / cw.fields / cw.bounds.
+## Safe at any frame rate (dt is clamped to 1/20 s; sub-steps keep sub-dt <= 1/120 s).
 func step(dt: float, cw: CollisionWorld) -> void:
-	if dt <= 0.0:
+	if dt <= 0.0 or not is_finite(dt):
 		return
-	dt = minf(dt, 1.0 / 20.0)
+	dt = minf(dt, 1.0 / 30.0)
 	_last_step_ms = Time.get_ticks_msec()
 	_sim_time += dt
 	if _spawn_t >= 0.0:
@@ -249,6 +401,13 @@ func step(dt: float, cw: CollisionWorld) -> void:
 	if _death_t >= 0.0:
 		_death_t += dt
 	_impact_cd = maxf(0.0, _impact_cd - dt)
+	_ant_cd = maxf(0.0, _ant_cd - dt)
+
+	var n := clampi(ceili(dt * 120.0 - 0.01), 1, 6)
+	if substeps > 0:
+		n = clampi(ceili(dt * 115.0 - 0.01), substeps, 6)
+	var h := dt / float(n)
+	_personality(dt, n, h)
 	_update_rest(dt)
 
 	if cw != null:
@@ -256,16 +415,146 @@ func step(dt: float, cw: CollisionWorld) -> void:
 	_top_y = _bounds.position.y + _bounds.size.y * top_margin_frac
 	_gather(cw, dt)
 
-	# substep size is kept <= ~1/115 s whatever the frame rate (stability), `substeps` is a minimum
-	var n := clampi(ceili(dt * 180.0 - 0.01), 2, 6)
-	if substeps > 0:
-		n = clampi(ceili(dt * 115.0 - 0.01), substeps, 6)
-	var h := dt / float(n)
+	var on := driven and not dead and _dash_t < 0.0
+	if on and not _drive_on:
+		_anchor = center
+		_anchor_v = velocity
+		_knock = Vector2.ZERO
+		_knock_v = Vector2.ZERO
+	_drive_on = on
 	_hit_speed = 0.0
 	for s in n:
 		_substep(h)
 
 	_post_step(cw)
+
+
+## Timers of the personality layer (dash, reactions, idle life, hops, deformation spring).
+func _personality(dt: float, n: int, h: float) -> void:
+	# deformation spring (semi-implicit, sub-stepped like the body)
+	var w2 := DQ_W * DQ_W
+	var cz := 2.0 * DQ_Z * DQ_W
+	for k in n:
+		_dqv += (-_dq * w2 - _dqv * cz) * h
+		_dq += _dqv * h
+	_dq = clampf(_dq, -0.32, 0.32)
+	var spd := velocity.length()
+	var want := clampf((spd - 260.0) / 2100.0, 0.0, 1.0)
+	_stretch += (want - _stretch) * (1.0 - exp(-dt * 14.0))
+	if spd > 60.0:
+		_stretch_axis = _stretch_axis.lerp(velocity / spd, 1.0 - exp(-dt * 20.0)).normalized()
+	_danger_s += (_danger - _danger_s) * (1.0 - exp(-dt * 6.0))
+	_charge_s += (_charge - _charge_s) * (1.0 - exp(-dt * 12.0))
+	_fever_s = move_toward(_fever_s, 1.0 if (_fever and not dead) else 0.0, dt * 2.5)
+	_shiver = maxf(0.0, _shiver - dt * 3.2)
+	if _react != "":
+		_react_t += dt
+		if _react_t >= _react_dur:
+			_react = ""
+	# dash
+	if _dash_t >= 0.0:
+		_dash_t += dt
+		if _dash_t >= Tuning.DASH_TIME or dead:
+			_dash_t = -1.0
+			_dash_snap = 0.35
+			for i in point_count:
+				_vel[i] *= 0.3
+			_cvel *= 0.3
+			velocity *= 0.3
+			_squash(_dash_dir, 0.3)
+			_anchor = center
+			_anchor_v = velocity
+			_tshift = center - target
+			_drive_on = false
+			dash_ended.emit(center)
+	_dash_snap = maxf(0.0, _dash_snap - dt)
+	# hops (visual: the body lifts off its shadow)
+	if _hop_t >= 0.0:
+		_hop_t += dt
+		var pre := 0.07
+		if _hop_t < pre:
+			_hop_off = 0.0
+		else:
+			var u := (_hop_t - pre) / _hop_dur
+			if u >= 1.0:
+				_hop_off = 0.0
+				_squash(Vector2.UP, 0.14 + _hop_h / radius * 0.12)
+				_hops_left -= 1
+				if _hops_left > 0:
+					_hop_t = 0.0
+					_squash(Vector2.UP, 0.12)
+				else:
+					_hop_t = -1.0
+			else:
+				_hop_off = -4.0 * _hop_h * u * (1.0 - u)
+				if _hop_t - dt < pre:
+					_squash(Vector2.UP, -0.2)
+	else:
+		_hop_off = 0.0
+	_wiggle = maxf(0.0, _wiggle - dt)
+	# idle life
+	if driven or dead or _dash_t >= 0.0 or not idle_life:
+		_undriven = 0.0
+		_idle_act = ""
+		_idle_cd = _rng.randf_range(0.4, 1.4)
+		return
+	_undriven += dt
+	if _idle_act != "":
+		_idle_act_t += dt
+		var dur := 1.7 if _idle_act == "yawn" else 0.9
+		if _idle_act_t >= dur:
+			_idle_act = ""
+	if _undriven < IDLE_AFTER or _idle_act != "" or _hop_t >= 0.0:
+		return
+	_idle_cd -= dt
+	if _idle_cd > 0.0:
+		return
+	_idle_cd = _rng.randf_range(1.6, 3.6)
+	var r := _rng.randf()
+	if _undriven > 7.0 and r < 0.22:
+		_idle_act = "yawn"
+		_squash(Vector2.UP, -0.1)
+	elif r < 0.5:
+		_idle_act = "bounce"
+		_start_hop(radius * _rng.randf_range(0.18, 0.3), 0.24, 1 + int(_rng.randf() < 0.4))
+	elif r < 0.75:
+		_idle_act = "wiggle"
+		_wiggle = 0.8
+	else:
+		_idle_act = "look"
+	_idle_act_t = 0.0
+	_face.on_idle(_idle_act)
+
+
+func _start_hop(height: float, dur: float, count: int) -> void:
+	_hop_h = height
+	_hop_dur = dur
+	_hops_left = count
+	_hop_t = 0.0
+	_squash(Vector2.UP, 0.16)
+
+
+## Kick the squash/stretch deformation spring. amount > 0 squashes along axis, < 0 stretches.
+func _squash(axis: Vector2, amount: float) -> void:
+	if axis.length_squared() < 0.0001 or not axis.is_finite():
+		return
+	axis = axis.normalized()
+	# adopt the new axis unless the current jiggle is stronger; then project (squash along the perpendicular
+	# axis == stretch along the current one)
+	var energy := absf(_dq) + absf(_dqv) / DQ_W
+	if energy < absf(amount) * 0.8:
+		_dq_axis = axis
+	else:
+		var dp := _dq_axis.dot(axis)
+		amount *= 2.0 * dp * dp - 1.0
+	_dqv += amount * DQ_W * 1.25
+
+
+static func _axis_scale(u: Vector2, a: float, p: float) -> Transform2D:
+	var v := Vector2(-u.y, u.x)
+	var xa := Vector2(1.0, 0.0) + u * (u.x * (a - 1.0)) + v * (v.x * (p - 1.0))
+	var ya := Vector2(0.0, 1.0) + u * (u.y * (a - 1.0)) + v * (v.y * (p - 1.0))
+	return Transform2D(xa, ya, Vector2.ZERO)
 
 
 func _update_rest(dt: float) -> void:
@@ -275,26 +564,69 @@ func _update_rest(dt: float) -> void:
 		squeeze += (tgt - squeeze) * (1.0 - exp(-dt * 12.0))
 		if absf(squeeze - tgt) < 0.003:
 			squeeze = tgt
-	if dt > 0.0 and _was_squeezing and not squeeze_input and prev > 0.45 and squeeze_pop and not dead:
+	if dt > 0.0 and _was_squeezing and not squeeze_input and prev > 0.45 and squeeze_pop and not dead and _dash_t < 0.0:
 		apply_impulse(Vector2(0, -150.0 * prev))
 		_radial_kick(60.0 * prev)
 	_was_squeezing = squeeze_input
 	var s := squeeze * squeeze * (3.0 - 2.0 * squeeze)
+	var free := 1.0 - s
 	var sx := lerpf(1.0, Tuning.SQUEEZE_X, s)
 	var sy := lerpf(1.0, Tuning.SQUEEZE_Y, s)
-	var br := 0.0 if dead else sin(_sim_time * 2.3) * 0.022 * (1.0 - s)
+	var br := 0.0 if dead else sin(_sim_time * 2.3) * 0.022 * free
 	var an := _anim_factors()
 	sx *= (1.0 + br) * an.x * an.y
 	sy *= (1.0 - br * 0.8) * an.x * an.z
+	# fever: a bit bigger; charge: compressed (wider only when not squeezed)
+	var big := 1.0 + 0.07 * _fever_s
+	var ch := _charge_s
+	sx *= big * (1.0 + 0.1 * ch * free)
+	sy *= big * (1.0 - 0.18 * ch)
+	# yawn: tall stretch; bored: sag
+	if _idle_act == "yawn":
+		var yk := sin(clampf(_idle_act_t / 1.7, 0.0, 1.0) * PI)
+		sy *= 1.0 + 0.1 * yk * free
+		sx *= 1.0 - 0.05 * yk * free
+	if _react == "bored":
+		var bk := sin(clampf(_react_t / _react_dur, 0.0, 1.0) * PI)
+		sx *= 1.0 + 0.06 * bk * free
+		sy *= 1.0 - 0.07 * bk
+	# deformation matrix (world frame): velocity stretch, dash stretch, squash spring, wiggle
+	var m := Transform2D.IDENTITY
+	var deform := false
+	var st := _stretch * 0.17 * free
+	if _dash_t >= 0.0:
+		var dk := minf(_dash_t / 0.05, 1.0)
+		m = _axis_scale(_dash_dir, 1.0 + 0.42 * dk * (0.4 + 0.6 * free), 1.0 / (1.0 + 0.3 * dk))
+		deform = true
+	elif st > 0.004:
+		m = _axis_scale(_stretch_axis, 1.0 + st, 1.0 / (1.0 + st))
+		deform = true
+	if absf(_dq) > 0.002:
+		var q := _dq * (0.35 + 0.65 * free)
+		m = _axis_scale(_dq_axis, 1.0 - q, 1.0 + q * 0.85) * m
+		deform = true
+	if _wiggle > 0.0:
+		var wk := sin(_wiggle / 0.8 * PI) * sin(_sim_time * 26.0) * 0.09 * free
+		m = _axis_scale(Vector2.RIGHT, 1.0 + wk, 1.0 - wk) * m
+		deform = true
+	if deform and absf(_rot) > 0.0001:
+		# rest offsets are rotated by _rot in the solver: conjugate so the deformation stays in world frame
+		m = Transform2D(-_rot, Vector2.ZERO) * m * Transform2D(_rot, Vector2.ZERO)
 	var n := point_count
+	var rx := radius * sx
+	var ry := radius * sy
 	var area := 0.0
 	for i in n:
-		var d := _dirs[i].lerp(_unit[i], 1.0 - s)
-		_rest[i] = Vector2(d.x * radius * sx, d.y * radius * sy)
+		var d := _unit[i] if free >= 1.0 else _dirs[i].lerp(_unit[i], free)
+		var r := Vector2(d.x * rx, d.y * ry)
+		if deform:
+			r = m.basis_xform(r)
+		_rest[i] = r
+	var p := _rest[n - 1]
 	for i in n:
-		var p := _rest[i]
-		var q := _rest[(i + 1) % n]
-		area += p.x * q.y - q.x * p.y
+		var q2 := _rest[i]
+		area += p.x * q2.y - q2.x * p.y
+		p = q2
 	_target_area = maxf(area * 0.5, 1.0)
 
 
@@ -328,16 +660,18 @@ func _anim_factors() -> Vector3:
 func _gather(cw: CollisionWorld, dt: float) -> void:
 	_near.clear()
 	var n := point_count
-	for i in n:
-		_ext[i] = Vector2.ZERO
+	var had_ext := _cext != Vector2.ZERO
 	_cext = Vector2.ZERO
 	if cw == null:
+		if had_ext:
+			_ext.fill(Vector2.ZERO)
 		return
 	var mn := points[0]
 	var mx := points[0]
 	for i in n:
-		mn = mn.min(points[i])
-		mx = mx.max(points[i])
+		var p := points[i]
+		mn = mn.min(p)
+		mx = mx.max(p)
 	var box := Rect2(mn, mx - mn).grow(velocity.length() * dt + radius * 0.6 + 12.0)
 	for s in cw.solids:
 		var r: Rect2 = s.rect
@@ -347,6 +681,10 @@ func _gather(cw: CollisionWorld, dt: float) -> void:
 		for i in n:
 			_ext[i] = cw.field_force(points[i])
 		_cext = cw.field_force(_cpos)
+		if _cext == Vector2.ZERO:
+			_cext = Vector2(0.0, 0.0000001)
+	elif had_ext:
+		_ext.fill(Vector2.ZERO)
 
 
 func _substep(h: float) -> void:
@@ -364,11 +702,12 @@ func _substep(h: float) -> void:
 	var den := 0.0
 	var area := 0.0
 	var prev := pts[n - 1]
+	var cp := _cpos
 	for i in n:
 		var p := pts[i]
 		c += p
 		va += vel[i]
-		var d := p - _cpos
+		var d := p - cp
 		var r := rest[i]
 		num += r.x * d.y - r.y * d.x
 		den += r.x * d.x + r.y * d.y
@@ -385,147 +724,254 @@ func _substep(h: float) -> void:
 	var k_shape := K_SHAPE * (1.0 + 1.2 * tense)
 	var c_shape := C_SHAPE * (1.0 + 0.8 * tense)
 	var deform := 1.0 - 0.65 * tense
-	var press := K_PRESSURE * clampf((_target_area - area) / _target_area, -0.5, 1.2)
+	var press := K_PRESSURE * clampf((_target_area - area) / _target_area, -0.5, 1.2) * 0.5
+	var cvel := _cvel
+	var cnv := _cn
+	_cn = Vector2.ZERO
 
 	var cacc := Vector2.ZERO
+	var has_ext := _cext != Vector2.ZERO
+	var pim := pts[n - 1]
+	var vim := vel[n - 1]
+	var rim := rest[n - 1]
+	var p := pts[0]
+	var v := vel[0]
+	var r0 := rest[0]
+	if has_ext:
+		for i in n:
+			acc[i] = _ext[i]
+	else:
+		acc.fill(Vector2.ZERO)
 	for i in n:
-		acc[i] = _ext[i]
-	for i in n:
-		var p := pts[i]
-		var v := vel[i]
-		var r := rest[i]
-		var goal := _cpos + Vector2(r.x * cs - r.y * sn, r.x * sn + r.y * cs)
-		var f := (goal - p) * k_shape + (_cvel - v) * c_shape
+		var j := i + 1 if i + 1 < n else 0
+		var pj := pts[j]
+		var vj := vel[j]
+		var rj := rest[j]
+		var goal := cp + Vector2(r0.x * cs - r0.y * sn, r0.x * sn + r0.y * cs)
+		var f := (goal - p) * k_shape + (cvel - v) * c_shape
 		cacc -= f
-		var j := (i + 1) % n
-		var im := (i - 1 + n) % n
-		f += (pts[im] + pts[j] - p * 2.0 - (rest[im] + rest[j] - r * 2.0)) * K_BEND + (vel[im] + vel[j] - v * 2.0) * C_BEND
-		acc[i] += f
-		var e := pts[j] - p
+		f += (pim + pj - p * 2.0 - (rim + rj - r0 * 2.0)) * K_BEND + (vim + vj - v * 2.0) * C_BEND
+		var e := pj - p
 		var el := e.length()
+		var pf := Vector2(e.y, -e.x) * press
 		if el > 0.0001:
 			var ed := e / el
-			var rl := (rest[j] - r).length()
-			var fs := (el - rl) * K_EDGE + (vel[j] - v).dot(ed) * C_EDGE
-			acc[i] += ed * fs
-			acc[j] -= ed * fs
-		var pf := Vector2(e.y, -e.x) * (press * 0.5)
-		acc[i] += pf
-		acc[j] += pf
+			var fs := (el - (rj - r0).length()) * K_EDGE + (vj - v).dot(ed) * C_EDGE
+			var fe := ed * fs
+			acc[i] += f + fe + pf
+			acc[j] += pf - fe
+		else:
+			acc[i] += f + pf
+			acc[j] += pf
+		pim = p
+		vim = v
+		rim = r0
+		p = pj
+		v = vj
+		r0 = rj
 	cacc = cacc / CENTER_MASS + _cext
 
-	if driven and not dead:
-		var to_t := target - c
-		var dist := to_t.length()
-		var ba := to_t * K_DRIVE - va * C_DRIVE
+	if _drive_on:
+		# anchor: exact critically-damped follow of the (shifted, clamped) target
+		var tg := target + _tshift
+		# keep the anchor (almost) a radius inside the playfield: the blob glides up to a wall and rests
+		# against it with a gentle squish instead of slamming into it at full drive
+		tg.x = clampf(tg.x, _bounds.position.x + radius * 0.95, _bounds.end.x - radius * 0.95)
+		tg.y = clampf(tg.y, _top_y + radius * 0.95, maxf(floor_y - radius * 0.95, _top_y + radius))
+		var x := _anchor - tg
+		var ex := exp(-DRIVE_W * h)
+		var kk := (_anchor_v + x * DRIVE_W) * h
+		_anchor = tg + (x + kk) * ex
+		_anchor_v = (_anchor_v - kk * DRIVE_W) * ex
+		var asp := _anchor_v.length()
+		var vcap := Tuning.MAX_BLOB_SPEED * 0.94
+		if asp > vcap:
+			_anchor_v *= vcap / asp
+		# leash: while the body is blocked the anchor waits for it instead of running away (no violent
+		# catch-up jolt when the obstacle clears)
+		var dlt := _anchor - c
+		var dl2 := dlt.length_squared()
+		var lmax := radius * 1.5
+		if dl2 > lmax * lmax:
+			var dn := dlt / sqrt(dl2)
+			_anchor = c + dn * lmax
+			var exc := (_anchor_v - va).dot(dn)
+			if exc > 0.0:
+				_anchor_v -= dn * exc
+		# knock offset (bounces / knockback) springs back to the finger
+		_knock_v += (-_knock * KNOCK_K - _knock_v * KNOCK_C) * h
+		_knock += _knock_v * h
+		var ba := (_anchor + _knock - c) * K_DRIVE + (_anchor_v + _knock_v - va) * C_DRIVE
 		var bl := ba.length()
-		if bl > MAX_DRIVE_ACC:
-			ba *= MAX_DRIVE_ACC / bl
+		if bl > DRIVE_ACC_MAX:
+			ba *= DRIVE_ACC_MAX / bl
+			bl = DRIVE_ACC_MAX
+		# limited push into touched surfaces
+		var cnl := cnv.length()
+		if cnl > 0.5:
+			var cn := cnv / cnl
+			var pr := -ba.dot(cn)
+			if pr > MAX_DRIVE_ACC:
+				ba += cn * (pr - MAX_DRIVE_ACC)
+			# softer while touching things: slides along surfaces instead of tearing the jelly on them
+			bl = ba.length()
+			if bl > CONTACT_ACC_MAX:
+				ba *= CONTACT_ACC_MAX / bl
+				bl = CONTACT_ACC_MAX
 		cacc += ba
-		var dir_t := to_t / dist if dist > 0.5 else Vector2.ZERO
-		var amt := clampf(dist / (radius * 1.1), 0.0, 1.0) * deform
-		# braking: front-facing w.r.t. the velocity also gets extra (squash on stops)
-		var dir_b := Vector2.ZERO
 		var vl := va.length()
-		if vl > 30.0 and ba.dot(va) < 0.0:
-			dir_b = va / vl
-		var bamt := clampf(vl / 1100.0, 0.0, 1.0) * (1.0 - amt) * deform
+		if bl > 1.0:
+			var dir_t := ba / bl
+			var dm := minf(bl, DEF_ACC) * deform
+			var braking := vl > 30.0 and ba.dot(va) < 0.0
+			var vdir := va / vl if vl > 0.001 else Vector2.ZERO
+			var bamt := clampf(vl / 1100.0, 0.0, 1.0) * 0.28 * dm
+			# per-point weights from the material direction rotated into the world (no sqrt per point)
+			var unit := _unit
+			var fw := dm * FRONT_PULL
+			var bw := dm * BACK_PULL
+			var dtl := Vector2(dir_t.x * cs + dir_t.y * sn, dir_t.y * cs - dir_t.x * sn)
+			var vdl := Vector2(vdir.x * cs + vdir.y * sn, vdir.y * cs - vdir.x * sn)
+			if braking:
+				for i in n:
+					acc[i] += ba + dir_t * (bamt * maxf(unit[i].dot(vdl), 0.0))
+			else:
+				for i in n:
+					var k := unit[i].dot(dtl)
+					acc[i] += ba + dir_t * (fw * k if k > 0.0 else bw * k)
+		else:
+			for i in n:
+				acc[i] += ba
+	elif _dash_t >= 0.0:
+		# hold the burst speed along the dash direction (collisions can still stop it)
+		var along := va.dot(_dash_dir)
+		var dv := maxf(Tuning.DASH_SPEED - along, 0.0) * 40.0
+		var side := va - _dash_dir * along
+		var da := _dash_dir * dv - side * 10.0
+		cacc += da
 		for i in n:
-			var dp := pts[i] - c
-			var dl := dp.length()
-			var w := 1.0
-			if dl > 0.001:
-				dp /= dl
-				var k := dp.dot(dir_t)
-				w += (FRONT_PULL * maxf(k, 0.0) - BACK_PULL * maxf(-k, 0.0)) * amt
-				var kb := dp.dot(dir_b)
-				w += 0.28 * maxf(kb, 0.0) * bamt
-			acc[i] += ba * w
+			acc[i] += da
 
-	var drag := exp(-DRAG_RELEASED * h) if (not driven or dead) else 1.0
+	var drag := exp(-DRAG_RELEASED * h) if (not _drive_on and _dash_t < 0.0) else 1.0
 	var rel := exp(-REL_DAMP * h)
 	var vmax := Tuning.MAX_BLOB_SPEED
+	var vmax2 := vmax * vmax
+	var left := _bounds.position.x + POINT_RADIUS
+	var right := _bounds.end.x - POINT_RADIUS
+	var top := _top_y + POINT_RADIUS
+	var flo := floor_y - POINT_RADIUS
+	var solids := not _near.is_empty()
+	# integrate velocities; the speed cap applies to the body's mean velocity (plus a cap on the relative
+	# velocity), so a lagging point can still catch up while the body travels at top speed
+	var vsum := Vector2.ZERO
 	for i in n:
-		var v2 := vel[i] + acc[i] * h
-		v2 = va + (v2 - va) * rel
-		v2 *= drag
-		var sp := v2.length()
-		if sp > vmax:
-			v2 *= vmax / sp
+		var v1 := va + (vel[i] + acc[i] * h - va) * rel
+		v1 *= drag
+		acc[i] = v1
+		vsum += v1
+	var vm := vsum / fn
+	var vml2 := vm.length_squared()
+	var vmc := vm
+	if vml2 > vmax2:
+		vmc = vm * (vmax / sqrt(vml2))
+	var rmax := vmax * 0.6
+	var rmax2 := rmax * rmax
+	for i in n:
+		var rv := acc[i] - vm
+		var rl2 := rv.length_squared()
+		if rl2 > rmax2:
+			rv *= rmax / sqrt(rl2)
+		var v2 := vmc + rv
 		var p2 := pts[i] + v2 * h
-		# snag release: a point caught on the far side of a thin solid tears free and snaps back
-		var rl2 := rest[i].length_squared()
-		if p2.distance_squared_to(_cpos) > rl2 * 2.9:
-			_ghost[i] = 0.12
-		if _ghost[i] > 0.0:
-			_ghost[i] -= h
-			_solids_off = true
-		_collide(p2, v2, POINT_RADIUS)
-		_solids_off = false
-		pts[i] = _cp
-		vel[i] = _cv
-	_cvel = (_cvel + cacc * h) * drag
-	var csp := _cvel.length()
-	if csp > vmax:
-		_cvel *= vmax / csp
-	_collide(_cpos + _cvel * h, _cvel, 0.0)
-	_cpos = _cp
-	_cvel = _cv
+		if solids:
+			# snag release: a point caught on the far side of a thin solid tears free and snaps back
+			if p2.distance_squared_to(cp) > rest[i].length_squared() * 2.9:
+				_ghost[i] = 0.12
+			if _ghost[i] > 0.0:
+				_ghost[i] -= h
+			else:
+				_collide(p2, v2, POINT_RADIUS)
+				p2 = _cp
+				v2 = _cv
+		# playfield bounds (inlined)
+		if p2.x < left:
+			p2.x = left
+			_cn.x += 1.0
+			if v2.x < 0.0:
+				_wall_hit(-v2.x, p2, Vector2.RIGHT)
+				v2.x = -v2.x * WALL_BOUNCE
+				v2.y *= 1.0 - FRICTION * 0.5
+		elif p2.x > right:
+			p2.x = right
+			_cn.x -= 1.0
+			if v2.x > 0.0:
+				_wall_hit(v2.x, p2, Vector2.LEFT)
+				v2.x = -v2.x * WALL_BOUNCE
+				v2.y *= 1.0 - FRICTION * 0.5
+		if p2.y > flo:
+			p2.y = flo
+			_cn.y -= 1.0
+			if v2.y > 0.0:
+				_wall_hit(v2.y, p2, Vector2.UP)
+				v2.y = -v2.y * 0.3
+				v2.x *= 1.0 - FRICTION
+		if p2.y < top:
+			p2.y = top
+			_cn.y += 1.0
+			if v2.y < 0.0:
+				_wall_hit(-v2.y, p2, Vector2.DOWN)
+				v2.y = -v2.y * 0.3
+		pts[i] = p2
+		vel[i] = v2
+	cvel = (cvel + cacc * h) * drag
+	var csp := cvel.length_squared()
+	if csp > vmax2:
+		cvel *= vmax / sqrt(csp)
+	var cp2 := cp + cvel * h
+	if solids:
+		var cn_keep := _cn
+		_collide(cp2, cvel, 0.0)
+		_cn = cn_keep
+		cp2 = _cp
+		cvel = _cv
+	cp2.x = clampf(cp2.x, _bounds.position.x, _bounds.end.x)
+	if cp2.y < _top_y:
+		cp2.y = _top_y
+		cvel.y = maxf(cvel.y, 0.0)
+	if cp2.y > floor_y:
+		cp2.y = floor_y
+		cvel.y = minf(cvel.y, 0.0)
+	_cpos = cp2
+	_cvel = cvel
 	points = pts
 	_vel = vel
 	_acc = acc
 
 
-## Resolves one particle against nearby solids and the playfield bounds. Result in _cp / _cv.
+## Resolves one particle against nearby solids. Result in _cp / _cv.
 func _collide(p: Vector2, v: Vector2, pr: float) -> void:
-	if not _solids_off:
-		for s in _near:
-			var rect: Rect2 = s.rect
-			if p.x < rect.position.x - pr or p.y < rect.position.y - pr or p.x > rect.end.x + pr or p.y > rect.end.y + pr:
-				continue
-			var shape: Dictionary = s.shape
-			var d := Geo.sdf(p, shape)
-			if d < pr:
-				var nrm := Geo.normal(p, shape)
-				p += nrm * (pr - d)
-				var sv: Vector2 = s.vel
-				var rv := v - sv
-				var vn := rv.dot(nrm)
-				if vn < 0.0:
-					if -vn > _hit_speed:
-						_hit_speed = -vn
-						_hit_pos = p
-						_hit_nrm = nrm
-					var vt := rv - nrm * vn
-					var b: float = s.bounce
-					rv = vt * (1.0 - FRICTION) - nrm * (vn * b * 0.85)
-					v = sv + rv
-	var left := _bounds.position.x + pr
-	var right := _bounds.end.x - pr
-	if p.x < left:
-		p.x = left
-		if v.x < 0.0:
-			_wall_hit(-v.x, p, Vector2.RIGHT)
-			v.x = -v.x * WALL_BOUNCE
-			v.y *= 1.0 - FRICTION * 0.5
-	elif p.x > right:
-		p.x = right
-		if v.x > 0.0:
-			_wall_hit(v.x, p, Vector2.LEFT)
-			v.x = -v.x * WALL_BOUNCE
-			v.y *= 1.0 - FRICTION * 0.5
-	if p.y > floor_y - pr:
-		p.y = floor_y - pr
-		if v.y > 0.0:
-			_wall_hit(v.y, p, Vector2.UP)
-			v.y = -v.y * 0.3
-			v.x *= 1.0 - FRICTION
-	var top := _top_y + pr
-	if p.y < top:
-		p.y = top
-		if v.y < 0.0:
-			_wall_hit(-v.y, p, Vector2.DOWN)
-			v.y = -v.y * 0.3
+	for s in _near:
+		var rect: Rect2 = s.rect
+		if p.x < rect.position.x - pr or p.y < rect.position.y - pr or p.x > rect.end.x + pr or p.y > rect.end.y + pr:
+			continue
+		var shape: Dictionary = s.shape
+		var d := Geo.sdf(p, shape)
+		if d < pr:
+			var nrm := Geo.normal(p, shape)
+			p += nrm * (pr - d)
+			_cn += nrm
+			var sv: Vector2 = s.vel
+			var rv := v - sv
+			var vn := rv.dot(nrm)
+			if vn < 0.0:
+				if -vn > _hit_speed:
+					_hit_speed = -vn
+					_hit_pos = p
+					_hit_nrm = nrm
+				var vt := rv - nrm * vn
+				var b: float = s.bounce
+				rv = vt * (1.0 - FRICTION) - nrm * (vn * b * 0.85)
+				v = sv + rv
 	_cp = p
 	_cv = v
 
@@ -539,21 +985,28 @@ func _wall_hit(speed: float, p: Vector2, nrm: Vector2) -> void:
 
 func _post_step(cw: CollisionWorld) -> void:
 	var n := point_count
+	var pts := points
+	var vel := _vel
 	var c := Vector2.ZERO
 	var va := Vector2.ZERO
 	var far := 0.0
+	var area := 0.0
+	var prev := pts[n - 1]
 	for i in n:
-		c += points[i]
-		va += _vel[i]
+		var p := pts[i]
+		c += p
+		va += vel[i]
+		area += prev.x * p.y - p.x * prev.y
+		prev = p
 	c /= float(n)
 	va /= float(n)
 	for i in n:
-		far = maxf(far, points[i].distance_squared_to(c))
+		far = maxf(far, pts[i].distance_squared_to(c))
 	# safety: NaN / exploded / inverted shape -> rebuild around the last good centre
 	if not c.is_finite() or not va.is_finite() or not _cpos.is_finite():
 		_reform(_last_good, Vector2.ZERO)
 		return
-	if far > pow(radius * 3.6, 2.0) or get_area() < _target_area * 0.05:
+	if far > radius * radius * 12.96 or absf(area) * 0.5 < _target_area * 0.05:
 		_reform(c, va)
 		return
 	center = c
@@ -580,9 +1033,12 @@ func _post_step(cw: CollisionWorld) -> void:
 						_vel[i] = v + imp * (1.0 + 0.22 * lead)
 					_cvel -= dir * minf(0.0, _cvel.dot(dir))
 					_cvel += imp
+					if _drive_on:
+						_knock_v += imp - dir * minf(0.0, (_anchor_v + _knock_v).dot(dir))
 					velocity = imp
 					impact.emit(il, center - dir * radius, dir)
 					_impact_cd = IMPACT_COOLDOWN
+					_squash(dir, -0.22)
 					if _expr_timer <= 0.0:
 						set_expression("excited", 0.5)
 	else:
@@ -591,8 +1047,17 @@ func _post_step(cw: CollisionWorld) -> void:
 	if _hit_speed > IMPACT_MIN and _impact_cd <= 0.0:
 		impact.emit(_hit_speed, _hit_pos, _hit_nrm)
 		_impact_cd = IMPACT_COOLDOWN
+		_squash(_hit_nrm, clampf((_hit_speed - 150.0) / 2300.0, 0.0, 0.3))
 		if _hit_speed > 750.0 and _expr_timer <= 0.0 and not dead:
 			set_expression("squint", 0.22)
+
+	# anticipation: a sharp reversal of the drive squashes the body before it shoots the other way
+	if _drive_on and _ant_cd <= 0.0:
+		var vl := va.length()
+		var al := _anchor_v.length()
+		if vl > 420.0 and al > 250.0 and _anchor_v.dot(va) < -0.25 * al * vl:
+			_squash(va / vl, clampf(vl / 2600.0, 0.0, 1.0) * 0.22 + 0.06)
+			_ant_cd = 0.28
 
 	if dead and _death_t >= DEATH_TIME and not _death_emitted:
 		_death_emitted = true
@@ -614,6 +1079,10 @@ func _reform(c: Vector2, v: Vector2) -> void:
 	center = c
 	velocity = v
 	_last_good = c
+	_anchor = c
+	_anchor_v = v
+	_knock = Vector2.ZERO
+	_knock_v = Vector2.ZERO
 
 
 func teleport(p: Vector2) -> void:
@@ -630,6 +1099,12 @@ func teleport(p: Vector2) -> void:
 	velocity = Vector2.ZERO
 	_last_good = p
 	_bouncer_key = ""
+	_anchor = p
+	_anchor_v = Vector2.ZERO
+	_knock = Vector2.ZERO
+	_knock_v = Vector2.ZERO
+	_tshift = Vector2.ZERO
+	_dash_t = -1.0
 
 
 func apply_impulse(v: Vector2) -> void:
@@ -639,6 +1114,8 @@ func apply_impulse(v: Vector2) -> void:
 		_vel[i] += v
 	_cvel += v
 	velocity += v
+	if _drive_on:
+		_knock_v += v
 
 
 ## Radial bulge (gulp when absorbing a droplet). strength ~1.
@@ -663,10 +1140,11 @@ func poke(at: Vector2, strength: float = 1.0) -> void:
 func get_area() -> float:
 	var n := point_count
 	var a := 0.0
+	var p := points[n - 1]
 	for i in n:
-		var p := points[i]
-		var q := points[(i + 1) % n]
+		var q := points[i]
 		a += p.x * q.y - q.x * p.y
+		p = q
 	return absf(a) * 0.5
 
 
@@ -710,6 +1188,8 @@ func set_expression(expr: String, duration: float = 0.6) -> void:
 	if expr == "hurt":
 		_flash = 1.0
 		_radial_kick(-90.0)
+		_shiver = maxf(_shiver, 0.7)
+		_react = ""
 
 
 func play_spawn() -> void:
@@ -718,6 +1198,7 @@ func play_spawn() -> void:
 	_death_emitted = false
 	_render_alpha = 1.0
 	_spawn_t = 0.0
+	_dash_t = -1.0
 	var c := center
 	_update_rest(0.0)
 	for i in point_count:
@@ -725,6 +1206,8 @@ func play_spawn() -> void:
 		_vel[i] = Vector2.ZERO
 	_cpos = c
 	_cvel = Vector2.ZERO
+	_anchor = c
+	_anchor_v = Vector2.ZERO
 	set_expression("happy", 0.8)
 	_face.blink_now()
 
@@ -733,6 +1216,7 @@ func play_merge_wobble() -> void:
 	for i in point_count:
 		var d := _dirs[i]
 		_vel[i] += Vector2(d.x * 260.0, -d.y * 200.0) * radius / Tuning.BLOB_RADIUS
+	_squash(Vector2.RIGHT, -0.15)
 	set_expression("happy", 0.7)
 
 
@@ -747,6 +1231,11 @@ func play_death() -> void:
 	_flash = 0.6
 	expression = "dizzy"
 	_expr_timer = 0.0
+	_dash_t = -1.0
+	_charge = 0.0
+	_fever = false
+	_danger = 0.0
+	_react = ""
 
 
 # ---------------------------------------------------------------- presentation
@@ -766,6 +1255,7 @@ func _apply_skin() -> void:
 	_mat.set_shader_parameter("gloss", clampf(float(d.get("gloss", 0.8)), 0.0, 1.0))
 	_mat.set_shader_parameter("translucency", clampf(float(d.get("translucency", 0.25)), 0.0, 1.0))
 	_mat.set_shader_parameter("time_offset", _time_offset)
+	_mat.set_shader_parameter("core_color", _base_col.lerp(Color.WHITE, 0.55))
 	# outline: a deep, saturated version of the body colour (dark skins get a lifted rim instead)
 	var lum := _base_col.get_luminance()
 	if lum < 0.22:
@@ -814,6 +1304,8 @@ func _process(delta: float) -> void:
 			expression = _base_expr
 	_flash = maxf(0.0, _flash - delta * 5.0)
 	_shield = move_toward(_shield, 1.0 if (in_safe_zone and not dead) else 0.0, delta * 4.0)
+	if not is_visible_in_tree():
+		return
 
 	var a := 1.0
 	if dead and _death_t >= 0.0:
@@ -825,14 +1317,13 @@ func _process(delta: float) -> void:
 	_mat.set_shader_parameter("flash", _flash * 0.85)
 	_mat.set_shader_parameter("shield", _shield)
 	_mat.set_shader_parameter("alpha_mul", a)
+	_mat.set_shader_parameter("fever", _fever_s)
+	var ch := _charge_s if not dead else 0.0
+	_mat.set_shader_parameter("charge", ch)
 	_body.modulate.a = flick
-	_face.modulate.a = flick * a
-	self_modulate.a = flick * a
-
 	_face.tick(delta, self)
-	queue_redraw()
-	_body.queue_redraw()
-	_face.queue_redraw()
+	if a > 0.0:
+		_body.queue_redraw()
 
 
 func get_display_expression() -> String:
@@ -843,15 +1334,15 @@ func get_display_expression() -> String:
 	return expression
 
 
+# ---------------------------------------------------------------- rendering (one draw call)
+
+## Fixed part of the batch (constant topology, rebuilt only when the point count changes):
+## [shadow soft ring][glow soft ring][shield soft ring][jelly body mesh][outline AA band]
 func _build_mesh_topology() -> void:
 	var n := point_count
 	var m := n * subdiv
 	_outline.resize(m)
-	_outline_uv.resize(m)
-	_mesh_pts.resize(2 * m + 1)
-	_mesh_uvs.resize(2 * m + 1)
-	_mesh_cols.resize(2 * m + 1)
-	_mesh_cols.fill(Color.WHITE)
+	_onrm.resize(m)
 	_cr_w.resize(subdiv * 4)
 	for k in subdiv:
 		var t := float(k) / float(subdiv)
@@ -861,122 +1352,207 @@ func _build_mesh_topology() -> void:
 		_cr_w[k * 4 + 1] = 0.5 * (2.0 - 5.0 * t2 + 3.0 * t3)
 		_cr_w[k * 4 + 2] = 0.5 * (t + 4.0 * t2 - 3.0 * t3)
 		_cr_w[k * 4 + 3] = 0.5 * (-t2 + t3)
+	var b := _batch
+	var k := n
+	_v_shadow = 0
+	_v_glow = 2 * k + 1
+	_v_shield = 4 * k + 2
+	_v_body = 6 * k + 3
+	_v_line = _v_body + 2 * m + 1
+	var nv := _v_line + 4 * m
+	var ni := 27 * k + 9 * m + 18 * m
+	b.pts.resize(BatchScript._po2(nv + 512))
+	b.cols.resize(b.pts.size())
+	b.uvs.resize(b.pts.size())
+	b.idx.resize(BatchScript._po2(ni + 1024))
+	b.base_v = nv
+	b.base_i = ni
+	var wh: Vector2 = b.white
+	for i in nv:
+		b.uvs[i] = wh
+		b.cols[i] = Color.WHITE
+		b.pts[i] = Vector2.ZERO
+	var w := 0
+	for base in [_v_shadow, _v_glow, _v_shield]:
+		for i in k:
+			var j := (i + 1) % k
+			for q in [0, 1 + i, 1 + j, 1 + i, 1 + k + i, 1 + k + j, 1 + i, 1 + k + j, 1 + j]:
+				b.idx[w] = base + q
+				w += 1
+	# jelly body: inner fan + ring (UV = material frame, < 2 => jelly shading)
 	for i in m:
 		var a := -PI * 0.5 + TAU * float(i) / float(m)
 		var uv := Vector2(0.5, 0.5) + Vector2(cos(a), sin(a)) * 0.5
-		_outline_uv[i] = uv
-		_mesh_uvs[1 + i] = Vector2(0.5, 0.5) + (uv - Vector2(0.5, 0.5)) * 0.55
-		_mesh_uvs[1 + m + i] = uv
-	_mesh_uvs[0] = Vector2(0.5, 0.5)
-	_mesh_idx.resize(m * 9)
-	var w := 0
+		b.uvs[_v_body + 1 + i] = Vector2(0.5, 0.5) + (uv - Vector2(0.5, 0.5)) * 0.55
+		b.uvs[_v_body + 1 + m + i] = uv
+	b.uvs[_v_body] = Vector2(0.5, 0.5)
 	for i in m:
 		var j := (i + 1) % m
-		# inner fan
-		_mesh_idx[w] = 0
-		_mesh_idx[w + 1] = 1 + i
-		_mesh_idx[w + 2] = 1 + j
-		# ring quad
-		_mesh_idx[w + 3] = 1 + i
-		_mesh_idx[w + 4] = 1 + m + i
-		_mesh_idx[w + 5] = 1 + m + j
-		_mesh_idx[w + 6] = 1 + i
-		_mesh_idx[w + 7] = 1 + m + j
-		_mesh_idx[w + 8] = 1 + j
-		w += 9
+		for q in [0, 1 + i, 1 + j, 1 + i, 1 + m + i, 1 + m + j, 1 + i, 1 + m + j, 1 + j]:
+			b.idx[w] = _v_body + q
+			w += 1
+	# outline band: 4 vertices per outline point (outer fringe, outer, inner, inner fringe)
+	for i in m:
+		var j := (i + 1) % m
+		var va := _v_line + i * 4
+		var vb := _v_line + j * 4
+		for s in 3:
+			for q in [va + s, vb + s, vb + s + 1, va + s, vb + s + 1, va + s + 1]:
+				b.idx[w] = q
+				w += 1
+	_outline_drawn = Color(0, 0, 0, 0)
+	_glow_live = true
+	_shield_live = true
 
 
-## Smooth outline (local coords) + mesh vertices. Returns the local centroid.
+## Smooth outline (local coords, incl. the render offset) + normals. Returns the local centroid.
 func _build_outline() -> Vector2:
 	var n := point_count
 	var xf := transform.affine_inverse()
-	var m := n * subdiv
+	var sd := subdiv
+	var m := n * sd
 	var c := Vector2.ZERO
+	var off := _render_off
+	var w := _cr_w
+	var p0 := points[n - 1]
+	var p1 := points[0]
+	var p2 := points[1 % n]
 	for i in n:
-		var p0 := points[(i - 1 + n) % n]
-		var p1 := points[i]
-		var p2 := points[(i + 1) % n]
 		var p3 := points[(i + 2) % n]
-		for k in subdiv:
+		for k in sd:
 			var b := k * 4
-			var q := p0 * _cr_w[b] + p1 * _cr_w[b + 1] + p2 * _cr_w[b + 2] + p3 * _cr_w[b + 3]
-			q = xf * q
-			_outline[i * subdiv + k] = q
+			var q := xf * (p0 * w[b] + p1 * w[b + 1] + p2 * w[b + 2] + p3 * w[b + 3]) + off
+			_outline[i * sd + k] = q
 			c += q
+		p0 = p1
+		p1 = p2
+		p2 = p3
 	c /= float(m)
-	_mesh_pts[0] = c
+	var prv := _outline[m - 1]
 	for i in m:
-		var q2 := _outline[i]
-		_mesh_pts[1 + i] = c + (q2 - c) * 0.55
-		_mesh_pts[1 + m + i] = q2
+		var nxt := _outline[i + 1 if i + 1 < m else 0]
+		var t := nxt - prv
+		var tl := t.length()
+		_onrm[i] = Vector2(t.y, -t.x) / tl if tl > 0.0001 else Vector2.UP
+		prv = _outline[i]
 	return c
 
 
-func _draw() -> void:
-	if points.size() < 3:
+## Soft feathered ring from every `subdiv`-th outline point into the fixed slot at v0.
+func _soft_ring(v0: int, c: Vector2, off: Vector2, grow: float, feather: float, col: Color, scale: float = 1.0) -> void:
+	var b := _batch
+	var bp: PackedVector2Array = b.pts
+	var bc: PackedColorArray = b.cols
+	var k := point_count
+	var sd := subdiv
+	var clear := Color(col.r, col.g, col.b, 0.0)
+	bp[v0] = c + off
+	bc[v0] = col
+	for i in k:
+		var q := _outline[i * sd]
+		var d := (q - c) * scale
+		var dl := d.length()
+		var dn := d / dl if dl > 0.001 else Vector2.UP
+		var a := c + d + dn * grow + off
+		bp[v0 + 1 + i] = a
+		bp[v0 + 1 + k + i] = a + dn * feather
+		bc[v0 + 1 + i] = col
+		bc[v0 + 1 + k + i] = clear
+	b.pts = bp
+	b.cols = bc
+
+
+func _collapse(v0: int, cnt: int, p: Vector2) -> void:
+	var b := _batch
+	var bp: PackedVector2Array = b.pts
+	for i in cnt:
+		bp[v0 + i] = p
+	b.pts = bp
+
+
+func _draw_body() -> void:
+	if points.size() < 3 or _render_alpha <= 0.0:
 		return
+	# render-only offsets: visual hop, shiver / charge quiver
+	var off := Vector2(0.0, _hop_off)
+	var qv := _shiver * 1.6 + _charge_s * 2.2 + maxf(_danger_s - 0.8, 0.0) * 3.0
+	if qv > 0.01:
+		off += Vector2(sin(_anim_time * 91.0), cos(_anim_time * 77.0)) * qv * radius / Tuning.BLOB_RADIUS
+	_render_off = off
 	var c := _build_outline()
+	var m := _outline.size()
 	var mn := _outline[0]
 	var mx := _outline[0]
 	for q in _outline:
 		mn = mn.min(q)
 		mx = mx.max(q)
 	_face.set_shape(_outline, c, (mx - mn) * 0.5, (mn + mx) * 0.5)
-	if _render_alpha <= 0.0:
-		return
-	var ci := get_canvas_item()
+	var b := _batch
+	b.begin()
 	var r := radius
+	var k := point_count
+	# shadow stays on the ground during hops (and fades a little)
 	if draw_shadow:
-		_soft_shape(ci, c, Vector2(r * 0.1, r * 0.32), -r * 0.08, r * 0.42, Color(0.24, 0.07, 0.25, 0.2))
-	if _glow > 0.0:
+		var lift := clampf(-_hop_off / maxf(r, 1.0), 0.0, 1.0)
+		_soft_ring(_v_shadow, c - off, Vector2(r * 0.1, r * 0.32), -r * 0.08, r * 0.42,
+			Color(0.24, 0.07, 0.25, 0.2 * (1.0 - 0.45 * lift)), 1.0 - 0.2 * lift)
+	else:
+		_collapse(_v_shadow, 2 * k + 1, c)
+	var glow := _glow if Tuning.quality > 0 else 0.0
+	var fev := _fever_s if Tuning.quality > 0 else 0.0
+	if glow > 0.0 or fev > 0.0:
 		var pulse := 0.85 + 0.15 * sin(_anim_time * 3.0)
 		var gc := _base_col.lerp(_sec_col, 0.4).lightened(0.25)
-		gc.a = 0.55 * _glow * pulse
-		_soft_shape(ci, c, Vector2.ZERO, r * 0.02, r * (0.35 + 0.45 * _glow) * pulse, gc)
+		gc.a = 0.55 * glow * pulse
+		gc = gc.lerp(Color(1.0, 0.82, 0.3, 0.5 * pulse), fev)
+		var g := maxf(glow, fev * 0.8)
+		_soft_ring(_v_glow, c, Vector2.ZERO, r * 0.02, r * (0.35 + 0.45 * g) * pulse, gc)
+		_glow_live = true
+	elif _glow_live:
+		_collapse(_v_glow, 2 * k + 1, c)
+		_glow_live = false
 	if _shield > 0.0:
 		var sp := 0.9 + 0.1 * sin(_anim_time * 5.0)
-		_soft_shape(ci, c, Vector2.ZERO, r * 0.1, r * 0.75 * sp, Color(0.6, 1.0, 0.92, 0.45 * _shield))
-
-
-## Soft feathered silhouette from the outline: solid colour inside (outline grown by `grow`), fading to 0 over `feather`.
-func _soft_shape(ci: RID, c: Vector2, off: Vector2, grow: float, feather: float, col: Color) -> void:
-	var stride := subdiv
-	var k := _outline.size() / stride
-	if _soft_n != k:
-		_soft_n = k
-		_soft_pts.resize(2 * k + 1)
-		_soft_cols.resize(2 * k + 1)
-		_soft_idx.resize(k * 9)
-		var w := 0
-		for i in k:
-			var j := (i + 1) % k
-			_soft_idx[w] = 0
-			_soft_idx[w + 1] = 1 + i
-			_soft_idx[w + 2] = 1 + j
-			_soft_idx[w + 3] = 1 + i
-			_soft_idx[w + 4] = 1 + k + i
-			_soft_idx[w + 5] = 1 + k + j
-			_soft_idx[w + 6] = 1 + i
-			_soft_idx[w + 7] = 1 + k + j
-			_soft_idx[w + 8] = 1 + j
-			w += 9
-	var clear := Color(col.r, col.g, col.b, 0.0)
-	_soft_pts[0] = c + off
-	_soft_cols[0] = col
-	for i in k:
-		var q := _outline[i * stride]
-		var d := q - c
-		var dl := d.length()
-		var dn := d / dl if dl > 0.001 else Vector2.UP
-		var a := q + dn * grow + off
-		_soft_pts[1 + i] = a
-		_soft_pts[1 + k + i] = a + dn * feather
-		_soft_cols[1 + i] = col
-		_soft_cols[1 + k + i] = clear
-	RenderingServer.canvas_item_add_triangle_array(ci, _soft_idx, _soft_pts, _soft_cols)
-
-
-func _draw_body() -> void:
-	if _render_alpha <= 0.0 or _outline.size() < 3:
-		return
-	RenderingServer.canvas_item_add_triangle_array(_body.get_canvas_item(), _mesh_idx, _mesh_pts, _mesh_cols, _mesh_uvs)
+		_soft_ring(_v_shield, c, Vector2.ZERO, r * 0.1, r * 0.75 * sp, Color(0.6, 1.0, 0.92, 0.45 * _shield))
+		_shield_live = true
+	elif _shield_live:
+		_collapse(_v_shield, 2 * k + 1, c)
+		_shield_live = false
+	# jelly mesh
+	var bp: PackedVector2Array = b.pts
+	var vb := _v_body
+	bp[vb] = c
+	for i in m:
+		var q := _outline[i]
+		bp[vb + 1 + i] = c + (q - c) * 0.55
+		bp[vb + 1 + m + i] = q
+	# outline band (anti-aliased both sides)
+	var f := maxf(r / Tuning.BLOB_RADIUS, 0.15)
+	var hw := clampf(1.6 + 1.4 * f, 1.6, 4.4) * 0.5
+	var core := maxf(hw - 0.5, 0.3)
+	var outer := hw + 0.5
+	var vl := _v_line
+	for i in m:
+		var q := _outline[i]
+		var nn := _onrm[i]
+		var v := vl + i * 4
+		bp[v] = q + nn * outer
+		bp[v + 1] = q + nn * core
+		bp[v + 2] = q - nn * core
+		bp[v + 3] = q - nn * outer
+	b.pts = bp
+	var oc := _outline_col.lerp(Color(0.72, 0.42, 0.05, 0.95), _fever_s * 0.8)
+	if oc != _outline_drawn:
+		_outline_drawn = oc
+		var bc: PackedColorArray = b.cols
+		var clear := Color(oc.r, oc.g, oc.b, 0.0)
+		for i in m:
+			var v := vl + i * 4
+			bc[v] = clear
+			bc[v + 1] = oc
+			bc[v + 2] = oc
+			bc[v + 3] = clear
+		b.cols = bc
+	# dynamic: face, extras, shield ring
+	_face.build(b, self)
+	b.flush(_body.get_canvas_item())
