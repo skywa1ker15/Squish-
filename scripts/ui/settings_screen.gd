@@ -1,12 +1,24 @@
 extends "res://scripts/ui/screen_base.gd"
 ## Settings: music / sfx volume (live), sensitivity, vibration, screen shake, left-handed, show FPS,
+## Graphics quality (Auto / Low / Medium / High, applied to Tuning.quality immediately),
 ## credits / about, reset progress (double confirm).
 
 const SliderScript := preload("res://scripts/ui/candy_slider.gd")
 const ToggleScript := preload("res://scripts/ui/candy_toggle.gd")
+const TabBarScript := preload("res://scripts/ui/tab_bar.gd")
+const QUALITY_LABELS := [["AUTO", "auto"], ["LOW", "low"], ["MEDIUM", "medium"], ["HIGH", "high"]]
+const QUALITY_HINTS := {
+	"auto": "Adapts to your phone to keep the game smooth.",
+	"low": "Fewest effects. Best for older phones & battery.",
+	"medium": "Balanced effects and performance.",
+	"high": "All the glow, particles and juice.",
+}
 
 var sliders := {}
 var toggles := {}
+## Segmented controls (key -> tab bar). "quality": AUTO / LOW / MEDIUM / HIGH.
+var segments := {}
+var _quality_hint: Label
 var _sens_label: Label
 
 
@@ -24,6 +36,7 @@ func _build() -> void:
 	_toggle_row(ctl, "left_handed", "split", "Left-handed buttons")
 
 	var disp := _section(box, "DISPLAY", 0.19)
+	_quality_row(disp)
 	_toggle_row(disp, "screen_shake", "bolt", "Screen shake")
 	_toggle_row(disp, "show_fps", "chart", "Show FPS")
 
@@ -131,6 +144,47 @@ func _toggle_row(parent: VBoxContainer, key: String, icon_name: String, title: S
 			Audio.haptic("medium"))
 	hb.add_child(t)
 	toggles[key] = t
+
+
+func _quality_row(parent: VBoxContainer) -> void:
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 10)
+	parent.add_child(vb)
+	var hb := HBoxContainer.new()
+	hb.add_theme_constant_override("separation", 16)
+	vb.add_child(hb)
+	hb.add_child(_icon_badge("sparkle", UiKit.C_SKY))
+	var tv := VBoxContainer.new()
+	tv.add_theme_constant_override("separation", 0)
+	tv.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	tv.alignment = BoxContainer.ALIGNMENT_CENTER
+	hb.add_child(tv)
+	var l := UiKit.label("Graphics", 30, UiKit.C_TEXT)
+	l.add_theme_font_override("font", UiKit.font(700))
+	tv.add_child(l)
+	_quality_hint = UiKit.label("", 21, UiKit.C_MUTED)
+	_quality_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	tv.add_child(_quality_hint)
+	var cur: String = Save.quality_setting()
+	var idx := 0
+	var specs: Array = []
+	for i in QUALITY_LABELS.size():
+		specs.append([QUALITY_LABELS[i][0], ""])
+		if QUALITY_LABELS[i][1] == cur:
+			idx = i
+	var seg: PanelContainer = TabBarScript.new()
+	seg.active_style = "sky"
+	seg.setup(specs, idx)
+	vb.add_child(seg)
+	for b in seg.get_tab_buttons():
+		(b as Button).add_theme_font_size_override("font_size", 24)
+	seg.tab_changed.connect(func(i: int) -> void:
+		var q: String = QUALITY_LABELS[i][1]
+		Save.set_setting("quality", q)
+		_quality_hint.text = QUALITY_HINTS.get(q, "")
+		Audio.haptic("tick"))
+	_quality_hint.text = QUALITY_HINTS.get(cur, "")
+	segments["quality"] = seg
 
 
 func _show_credits() -> void:

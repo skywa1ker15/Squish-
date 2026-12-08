@@ -233,10 +233,12 @@ static func _squash(b: Control, down: bool) -> void:
 	var tw := b.create_tween()
 	b.set_meta("ui_tween", tw)
 	if down:
-		tw.tween_property(b, "scale", Vector2(1.05, 0.93), 0.07).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+		tw.tween_property(b, "scale", Vector2(1.06, 0.9), 0.06).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
 	else:
-		tw.tween_property(b, "scale", Vector2(0.97, 1.04), 0.08).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
-		tw.tween_property(b, "scale", Vector2.ONE, 0.35).set_trans(Tween.TRANS_ELASTIC).set_ease(Tween.EASE_OUT)
+		# overshoot: stretch tall, then settle with a springy wobble
+		tw.tween_property(b, "scale", Vector2(0.94, 1.08), 0.07).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+		tw.tween_property(b, "scale", Vector2(1.03, 0.98), 0.08).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
+		tw.tween_property(b, "scale", Vector2.ONE, 0.32).set_trans(Tween.TRANS_ELASTIC).set_ease(Tween.EASE_OUT)
 
 
 ## style: "primary" (pink), "secondary" (white), "accent" (mint), "gold", "danger", "ghost" (+ "sky", "grape", "coral").
@@ -490,3 +492,92 @@ static func shake(node: Control, strength: float = 14.0) -> void:
 		var off := strength * (1.0 - i / 6.0) * (1.0 if i % 2 == 0 else -1.0)
 		tw.tween_property(node, "position:x", p0 + off, 0.04)
 	tw.tween_property(node, "position:x", p0, 0.04)
+
+
+
+## Staggered elastic entrance for a list of nodes (cascade).
+static func stagger_in(nodes: Array, delay: float = 0.0, step: float = 0.05) -> void:
+	var i := 0
+	for n in nodes:
+		if n is CanvasItem:
+			pop_in(n, delay + i * step)
+			i += 1
+
+
+## Bouncy "drop in" entrance: starts squashed above its slot, lands with a jelly wobble (scale only, so it is
+## safe inside containers).
+static func drop_in(node: Control, delay: float = 0.0) -> void:
+	if node == null:
+		return
+	node.modulate.a = 0.0
+	node.scale = Vector2(0.7, 1.35)
+	var tw := node.create_tween()
+	if delay > 0.0:
+		tw.tween_interval(delay)
+	tw.tween_callback(func() -> void: node.pivot_offset = Vector2(node.size.x * 0.5, node.size.y))
+	tw.tween_property(node, "modulate:a", 1.0, 0.12)
+	tw.tween_property(node, "scale", Vector2(1.18, 0.82), 0.12).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
+	tw.tween_property(node, "scale", Vector2.ONE, 0.6).set_trans(Tween.TRANS_ELASTIC).set_ease(Tween.EASE_OUT)
+
+
+## Number tick-up on a Label ("1,234"); fmt_cb(int) -> String optional. Returns the tween.
+static func tick_label(l: Label, from: int, to: int, duration: float = 0.8, fmt_cb: Callable = Callable(), delay: float = 0.0) -> Tween:
+	var f := fmt_cb if fmt_cb.is_valid() else func(v: int) -> String: return fmt(v)
+	l.text = f.call(from)
+	var tw := l.create_tween()
+	if delay > 0.0:
+		tw.tween_interval(delay)
+	tw.tween_method(func(v: float) -> void: l.text = f.call(int(round(v))), float(from), float(to), duration) \
+		.set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+	l.pivot_offset = l.size * 0.5
+	tw.tween_property(l, "scale", Vector2(1.18, 1.18), 0.08)
+	tw.tween_property(l, "scale", Vector2.ONE, 0.35).set_trans(Tween.TRANS_ELASTIC).set_ease(Tween.EASE_OUT)
+	return tw
+
+
+## Reward fly-in: `count` small icons burst from `from` (global) and swoop to `to` (global) on `parent`.
+## on_arrive is called once per icon (e.g. to bump a counter). Cheap: <= 10 UiIcon nodes, freed on arrival.
+static func fly_icons(parent: Node, icon_name: String, from: Vector2, to: Vector2, count: int = 6,
+		on_arrive: Callable = Callable(), size: float = 44.0, delay: float = 0.0) -> void:
+	if parent == null or not parent.is_inside_tree():
+		return
+	var layer := Control.new()
+	layer.set_anchors_preset(Control.PRESET_FULL_RECT)
+	layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	layer.z_index = 80
+	parent.add_child(layer)
+	# work in the layer's local space (no top_level: it would drop the parent's z order)
+	var inv := layer.get_global_transform().affine_inverse()
+	from = inv * from
+	to = inv * to
+	var n := clampi(count, 1, 10)
+	var left := [n]
+	for i in n:
+		var ic := make_icon(icon_name, size)
+		ic.position = from - Vector2(size, size) * 0.5
+		ic.scale = Vector2.ZERO
+		ic.pivot_offset = Vector2(size, size) * 0.5
+		layer.add_child(ic)
+		var ang := -PI * 0.5 + randf_range(-1.3, 1.3)
+		var mid := from + Vector2(cos(ang), sin(ang)) * randf_range(70.0, 150.0)
+		var t0 := delay + i * 0.06
+		var tw := ic.create_tween()
+		tw.tween_interval(t0)
+		tw.set_parallel(true)
+		tw.tween_property(ic, "scale", Vector2.ONE, 0.18).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+		tw.tween_property(ic, "position", mid - Vector2(size, size) * 0.5, 0.25).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+		tw.chain().tween_property(ic, "position", to - Vector2(size, size) * 0.5, 0.42).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_IN)
+		tw.parallel().tween_property(ic, "scale", Vector2(0.6, 0.6), 0.42)
+		tw.chain().tween_callback(func() -> void:
+			ic.queue_free()
+			if on_arrive.is_valid():
+				on_arrive.call()
+			left[0] -= 1
+			if left[0] <= 0 and is_instance_valid(layer):
+				layer.queue_free())
+
+
+static func make_icon(icon_name: String, size: float) -> Control:
+	var ic := UiIcon.make(icon_name, size, Color.WHITE if icon_name == "coin" else C_PINK)
+	ic.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	return ic

@@ -1,15 +1,22 @@
 extends Node
-## Autoload "Progress" — stats, missions, achievements, daily challenge & daily login rewards.
-## All persistent state lives in Save.data ("stats", "missions", "achievements", "daily", "login").
+## Autoload "Progress" — stats, missions, achievements, daily challenge & daily login rewards, player level / XP,
+## the high-score goal ladder and the Goo Capsule machine.
+## All persistent state lives in Save.data ("stats", "missions", "achievements", "daily", "login", "player",
+## "capsule", "goals"). Everything is earned by playing: there are no real-money purchases anywhere.
 
 signal mission_completed(mission: Dictionary)
 signal achievement_unlocked(achievement: Dictionary)
 signal item_unlocked(kind: String, id: String)
+## Emitted for every level gained (info = {"level","reward_text","coins","tokens","items","title"}).
+signal level_up(info: Dictionary)
 
 const MAX_EVENTS := ["combo", "time", "score", "no_hit_time", "coins_run", "clean_score"]
 ## track() event -> run dict key used to reconcile at end_run
-const RUN_KEYS := {"droplet": "droplets", "rare": "rares", "multi": "multis", "split": "splits", "hit": "hits"}
+const RUN_KEYS := {"droplet": "droplets", "rare": "rares", "multi": "multis", "split": "splits", "hit": "hits",
+	"near_miss": "near_misses", "dash": "dashes", "smash": "smashes", "perfect": "perfects", "fever": "fevers",
+	"event": "events"}
 const ACTIVE_MISSIONS := 3
+const MAX_PLAYER_LEVEL := 99
 
 ## Testing hook: {"year","month","day"} overrides the system date when non-empty.
 var date_override: Dictionary = {}
@@ -29,6 +36,7 @@ var _rng := RandomNumberGenerator.new()
 func _ready() -> void:
 	_rng.randomize()
 	_ensure_missions()
+	_ensure_meta()
 	if not Save.data_reset.is_connected(_on_data_reset):
 		Save.data_reset.connect(_on_data_reset)
 	# retroactive check (e.g. after an update added achievements); deferred so Notify is ready
@@ -38,6 +46,23 @@ func _ready() -> void:
 func _on_data_reset() -> void:
 	_in_run = false
 	_ensure_missions()
+	_ensure_meta()
+
+
+## Initialises v1.1 sections for saves made before they existed (no retroactive goal payouts).
+func _ensure_meta() -> void:
+	if Save.data.is_empty():
+		return
+	var g: Dictionary = Save.data["goals"]
+	if int(g.get("claimed", -1)) < 0:
+		var claimed := 0
+		for rung in GameData.GOAL_LADDER:
+			if int(rung) <= Save.best_score:
+				claimed = int(rung)
+		while GameData.goal_above(claimed) <= Save.best_score:
+			claimed = GameData.goal_above(claimed)
+		g["claimed"] = claimed
+		Save.mark_dirty()
 
 
 # ================================================================================================ runs
@@ -53,6 +78,7 @@ func begin_run(mode: String) -> void:
 	_run_unlocks = []
 	_last_combo = 0
 	_run_start = {}
+	_run_max["zone_reached"] = 1
 	_ensure_missions()
 	for m in _missions():
 		_run_start[int(m["serial"])] = int(m["progress"])
@@ -61,7 +87,9 @@ func begin_run(mode: String) -> void:
 ## Live run events (real-time mission progress + notifications). Events:
 ## "droplet", "rare", "multi", "heart", "split", "merge", "squeeze_pass", "bounce_pad", "safe_zone", "hit",
 ## "combo" (amount = current combo), "time" (amount = seconds survived, int), "score" (amount = current score),
-## "no_hit_time" (amount = seconds since last hit, int), "milestone" (amount = score milestone reached)
+## "no_hit_time" (amount = seconds since last hit, int), "milestone" (amount = score milestone reached),
+## v1.1: "near_miss", "dash", "smash", "perfect", "fever" (fever started), "event" (run event survived/started),
+## "zone" (entered a new zone; amount = the zone number reached, e.g. 2, or 1 to just count it).
 func track(event: String, amount: int = 1) -> void:
 	if not _in_run:
 		begin_run("endless")
@@ -79,6 +107,9 @@ func track(event: String, amount: int = 1) -> void:
 				_run_max["clean_score"] = maxi(int(_run_max.get("clean_score", 0)), amount)
 		"milestone":
 			_run["milestone"] = int(_run.get("milestone", 0)) + 1
+		"zone":
+			_run["zone"] = int(_run.get("zone", 0)) + 1
+			_run_max["zone_reached"] = maxi(maxi(int(_run_max.get("zone_reached", 1)), int(_run["zone"]) + 1), amount)
 		"hit":
 			_run["hit"] = int(_run.get("hit", 0)) + maxi(amount, 1)
 			_last_combo = 0
@@ -91,8 +122,14 @@ func track(event: String, amount: int = 1) -> void:
 
 ## End of run. run keys: mode, score, time (s), droplets, rares, multis, best_combo, splits, hits, distance (px),
 ## coins (earned in run), theme, death_cause (String), daily_objective_met (bool)
+## v1.1 optional keys: near_misses, dashes, smashes, perfects, fevers, events (counts), zones (highest zone
+## number reached, 1 = never left the first zone).
 ## Returns: {"coins_total": int, "new_best": bool, "best": int, "missions": Array[Dictionary],
-##           "achievements": Array[Dictionary], "unlocks": Array[{"kind","id"}], "daily_reward": int}
+##           "achievements": Array[Dictionary], "unlocks": Array[{"kind","id"}], "daily_reward": int,
+##           "xp_gained": int, "xp_breakdown": Array[[label, xp]], "level": int (after the run),
+##           "level_before": int, "xp_before": int, "xp_next_before": int, "xp": int, "xp_next": int,
+##           "level_ups": Array[{"level","reward_text","coins","tokens","items","title"}],
+##           "next_goal": {"score","text","reward"}, "goals_beaten": Array[{"score","reward"}], "goal_reward": int}
 func end_run(run: Dictionary) -> Dictionary:
 	if not _in_run:
 		begin_run(str(run.get("mode", "endless")))
@@ -110,6 +147,9 @@ func end_run(run: Dictionary) -> Dictionary:
 	_run_max["time"] = maxi(int(_run_max.get("time", 0)), int(t))
 	_run_max["combo"] = maxi(int(_run_max.get("combo", 0)), int(run.get("best_combo", 0)))
 	_run_max["coins_run"] = run_coins
+	var zones := maxi(int(run.get("zones", 1)), 1)
+	_run["zone"] = maxi(int(_run.get("zone", 0)), zones - 1)
+	_run_max["zone_reached"] = maxi(int(_run_max.get("zone_reached", 1)), zones)
 	if int(run.get("hits", 0)) == 0 and int(_run.get("hit", 0)) == 0:
 		_run_max["clean_score"] = maxi(int(_run_max.get("clean_score", 0)), score)
 		_run_max["no_hit_time"] = maxi(int(_run_max.get("no_hit_time", 0)), int(t))
@@ -136,6 +176,14 @@ func end_run(run: Dictionary) -> Dictionary:
 	s["longest_run"] = maxf(float(s["longest_run"]), t)
 	s["total_distance"] = float(s["total_distance"]) + float(run.get("distance", 0.0))
 	s["best_no_hit"] = maxi(int(s["best_no_hit"]), int(_run_max.get("no_hit_time", 0)))
+	s["total_near_misses"] = int(s.get("total_near_misses", 0)) + int(_run.get("near_miss", 0))
+	s["total_dashes"] = int(s.get("total_dashes", 0)) + int(_run.get("dash", 0))
+	s["total_smashes"] = int(s.get("total_smashes", 0)) + int(_run.get("smash", 0))
+	s["total_perfects"] = int(s.get("total_perfects", 0)) + int(_run.get("perfect", 0))
+	s["total_fevers"] = int(s.get("total_fevers", 0)) + int(_run.get("fever", 0))
+	s["total_events"] = int(s.get("total_events", 0)) + int(_run.get("event", 0))
+	s["total_zones"] = int(s.get("total_zones", 0)) + int(_run.get("zone", 0))
+	s["best_zone"] = maxi(int(s.get("best_zone", 1)), int(_run_max.get("zone_reached", 1)))
 	var cause := str(run.get("death_cause", ""))
 	if cause != "":
 		var dbc: Dictionary = s["deaths_by_cause"]
@@ -179,13 +227,67 @@ func end_run(run: Dictionary) -> Dictionary:
 	_check_achievements(false)
 	_check_special_unlocks(false)
 
+	# --- goal ladder (short-term score targets with a coin reward)
+	var goals_beaten := _claim_goals(score)
+	var goal_reward := 0
+	for g in goals_beaten:
+		goal_reward += int(g["reward"])
+
+	# --- XP & levels
+	var before := get_level_info()
+	var met_daily := mode == "daily" and daily_reward > 0
+	var eff := run.duplicate()
+	for ev in RUN_KEYS:
+		eff[RUN_KEYS[ev]] = int(_run.get(ev, 0))
+	eff["zones"] = int(_run_max.get("zone_reached", 1))
+	var breakdown := run_xp_breakdown(eff, _run_missions.size(), _run_achievements.size(), new_best, met_daily)
+	var xp := 0
+	for e in breakdown:
+		xp += int(e[1])
+	if int(s["games_played"]) == 1 and int(before["level"]) == 1:
+		# the very first run always reaches level 2
+		var need := int(before["xp_next"]) - int(before["xp"])
+		if xp < need:
+			breakdown.append(["First run", need - xp])
+			xp = need
+	var level_ups := add_xp(xp)
+	# level-based achievements & items
+	_check_achievements(false)
+
 	var completed: Array = _run_missions.duplicate()
 	_refill_missions()
 	_in_run = false
 	Save.mark_dirty(true)
+	var after := get_level_info()
 	return {"coins_total": Save.coins, "new_best": new_best, "best": Save.best_score,
 		"missions": completed, "achievements": _run_achievements.duplicate(), "unlocks": _run_unlocks.duplicate(),
-		"daily_reward": daily_reward}
+		"daily_reward": daily_reward, "xp_gained": xp, "xp_breakdown": breakdown, "level": int(after["level"]),
+		"xp": int(after["xp"]), "xp_next": int(after["xp_next"]), "level_before": int(before["level"]),
+		"xp_before": int(before["xp"]), "xp_next_before": int(before["xp_next"]), "level_ups": level_ups,
+		"next_goal": get_next_goal(), "goals_beaten": goals_beaten, "goal_reward": goal_reward}
+
+
+## XP for a finished run as [[label, xp], ...] (only non-zero entries). Pure: does not change any state.
+func run_xp_breakdown(run: Dictionary, missions_done: int = 0, achievements_done: int = 0, new_best: bool = false,
+		daily_met: bool = false) -> Array:
+	var out: Array = []
+	var score := int(run.get("score", 0))
+	var t := float(run.get("time", 0.0))
+	var add := func(label: String, v: int) -> void:
+		if v > 0:
+			out.append([label, v])
+	add.call("Run", 20 + int(t * 0.4))
+	add.call("Score", score / 20)
+	add.call("Droplets", int(run.get("droplets", 0)) + int(run.get("rares", 0)) * 4)
+	var skill := int(run.get("near_misses", 0)) * 3 + int(run.get("perfects", 0)) * 6 + int(run.get("smashes", 0)) * 4 \
+		+ int(run.get("dashes", 0)) + int(run.get("fevers", 0)) * 15
+	add.call("Skill", skill)
+	var zones := maxi(int(run.get("zones", 1)), 1)
+	add.call("Zones & events", (zones - 1) * 30 + int(run.get("events", 0)) * 20)
+	add.call("Missions", missions_done * 15 + achievements_done * 10)
+	add.call("New best", 25 if new_best else 0)
+	add.call("Daily", 50 if daily_met else 0)
+	return out
 
 
 ## Re-evaluates achievements and score/streak unlocks against the stored stats (outside of runs).
@@ -239,7 +341,7 @@ func _new_mission(existing: Array) -> Dictionary:
 	var weights: Array = []
 	var recent: Array = Save.data["missions"].get("recent", [])
 	for t in GameData.MISSIONS:
-		if used_t.has(t["id"]) or used_e.has(t["event"]):
+		if used_t.has(t["id"]) or used_e.has(t["event"]) or not _template_available(t):
 			continue
 		var w := 1.0
 		if recent.has(t["id"]):
@@ -264,13 +366,31 @@ func _new_mission(existing: Array) -> Dictionary:
 	var done_count := int(Save.data["stats"].get("missions_completed", 0))
 	var base_tier := mini(done_count / 5, 3)
 	var tier := clampi(base_tier - (1 if _rng.randf() < 0.3 else 0), 0, 3)
-	var targets: Array = pick["targets"]
-	var target := int(targets[mini(tier, targets.size() - 1)])
+	var target := mission_target(pick, tier)
 	var reward := int(round(float(pick["reward"]) * (1.0 + 0.6 * tier) / 5.0) * 5)
 	var md: Dictionary = Save.data["missions"]
 	md["serial"] = int(md.get("serial", 0)) + 1
 	return {"tid": pick["id"], "target": target, "reward": reward, "progress": 0, "done": false,
 		"tier": tier, "serial": md["serial"]}
+
+
+## Is a mission template offered to this player yet? (new mechanics only after they were seen)
+func _template_available(t: Dictionary) -> bool:
+	var st: Dictionary = Save.data["stats"]
+	if int(st.get("games_played", 0)) < int(t.get("min_games", 0)):
+		return false
+	if t.has("unlock_stat") and float(st.get(str(t["unlock_stat"]), 0)) <= 0.0:
+		return false
+	return true
+
+
+## Target for a template at a tier. "dynamic": "best" templates scale with the player's best score.
+func mission_target(t: Dictionary, tier: int) -> int:
+	var targets: Array = t["targets"]
+	var v := float(targets[clampi(tier, 0, targets.size() - 1)])
+	if str(t.get("dynamic", "")) == "best":
+		return GameData.nice_round(maxf(float(Save.best_score), 1500.0) * v)
+	return int(v)
 
 
 func _value_for(m: Dictionary, live: bool) -> int:
@@ -343,7 +463,29 @@ func _mission_public(m: Dictionary) -> Dictionary:
 		"kind": tmpl.get("kind", "run")}
 
 
-## [{"id","desc","progress","target","reward","done"}] — always 3 active missions
+## Missions can be rerolled once per day for free (not during a run, not completed ones).
+func can_reroll_mission() -> bool:
+	if _in_run or Save.data.is_empty():
+		return false
+	return _day_number(_today()) > int(Save.data["missions"].get("reroll_day", -100))
+
+
+## Replaces active mission `index` with a different one. Returns its public dict, or {} if not allowed.
+func reroll_mission(index: int) -> Dictionary:
+	if not can_reroll_mission():
+		return {}
+	var act := _missions()
+	if index < 0 or index >= act.size() or bool(act[index]["done"]):
+		return {}
+	var m := _new_mission(act)
+	# keep the same difficulty tier feel: never reroll into an already-progressed state
+	act[index] = m
+	Save.data["missions"]["reroll_day"] = _day_number(_today())
+	Save.mark_dirty(true)
+	return _mission_public(m)
+
+
+## [{"id","desc","progress","target","reward","done","icon","kind"}] — always 3 active missions
 func get_active_missions() -> Array:
 	_ensure_missions()
 	var out: Array = []
@@ -360,6 +502,8 @@ func _stat_value(stat: String, live: bool) -> float:
 	var base := float(s.get(stat, 0))
 	if stat == "items_owned":
 		return float(Save.owned_count())
+	if stat == "player_level":
+		return float(Save.data["player"].get("level", 1))
 	if not (live and _in_run):
 		return base
 	match stat:
@@ -381,6 +525,20 @@ func _stat_value(stat: String, live: bool) -> float:
 			return base + float(_run.get("squeeze_pass", 0))
 		"total_bounces":
 			return base + float(_run.get("bounce_pad", 0))
+		"total_near_misses":
+			return base + float(_run.get("near_miss", 0))
+		"total_smashes":
+			return base + float(_run.get("smash", 0))
+		"total_perfects":
+			return base + float(_run.get("perfect", 0))
+		"total_fevers":
+			return base + float(_run.get("fever", 0))
+		"total_events":
+			return base + float(_run.get("event", 0))
+		"total_zones":
+			return base + float(_run.get("zone", 0))
+		"best_zone":
+			return maxf(base, float(_run_max.get("zone_reached", 1)))
 	return base
 
 
@@ -429,6 +587,8 @@ func _check_special_unlocks(live: bool) -> void:
 			if u.begins_with("best_score:") and best >= float(u.substr(11)):
 				_grant_item(k, it["id"])
 			elif u.begins_with("daily_streak:") and streak >= float(u.substr(13)):
+				_grant_item(k, it["id"])
+			elif u.begins_with("level:") and int(Save.data["player"].get("level", 1)) >= int(u.substr(6)):
 				_grant_item(k, it["id"])
 
 
@@ -656,4 +816,213 @@ func get_stats() -> Dictionary:
 	s["items_owned"] = Save.owned_count()
 	s["daily_streak"] = daily_streak()
 	s["coins"] = Save.coins
+	s["player_level"] = int(Save.data["player"].get("level", 1))
 	return s
+
+
+# ================================================================================================ player level
+
+## {"level": int, "xp": int (progress inside the level), "xp_next": int (needed for the next level),
+##  "total_xp": int, "title": String, "color": Color}
+func get_level_info() -> Dictionary:
+	var p: Dictionary = Save.data.get("player", {})
+	var lvl := maxi(int(p.get("level", 1)), 1)
+	return {"level": lvl, "xp": int(p.get("xp", 0)), "xp_next": GameData.xp_for_level(lvl),
+		"total_xp": int(p.get("total_xp", 0)), "title": GameData.level_title(lvl), "color": GameData.level_color(lvl)}
+
+
+## Adds XP, applies every level reward reached. Returns the level-ups [{"level","reward_text",...}].
+func add_xp(amount: int) -> Array:
+	var ups: Array = []
+	if amount <= 0:
+		return ups
+	var p: Dictionary = Save.data["player"]
+	p["xp"] = int(p.get("xp", 0)) + amount
+	p["total_xp"] = int(p.get("total_xp", 0)) + amount
+	Save.data["stats"]["total_xp"] = int(p["total_xp"])
+	while int(p["level"]) < MAX_PLAYER_LEVEL and int(p["xp"]) >= GameData.xp_for_level(int(p["level"])):
+		p["xp"] = int(p["xp"]) - GameData.xp_for_level(int(p["level"]))
+		p["level"] = int(p["level"]) + 1
+		ups.append(_apply_level_reward(int(p["level"])))
+	if int(p["level"]) >= MAX_PLAYER_LEVEL:
+		p["xp"] = mini(int(p["xp"]), GameData.xp_for_level(MAX_PLAYER_LEVEL))
+	Save.mark_dirty()
+	return ups
+
+
+func _apply_level_reward(level: int) -> Dictionary:
+	var r: Dictionary = GameData.level_rewards(level)
+	var parts: Array = []
+	var coins := int(r["coins"])
+	if coins > 0:
+		Save.add_coins(coins)
+		parts.append("+%s Goo" % GameData.format_int(coins))
+	var tokens := int(r["tokens"])
+	if tokens > 0:
+		add_capsule_tokens(tokens)
+		parts.append("+%d Capsule token%s" % [tokens, "s" if tokens > 1 else ""])
+	var items: Array = []
+	for it in r["items"]:
+		if not Save.is_owned(it["kind"], it["id"]):
+			_grant_item(it["kind"], it["id"])
+			items.append(it)
+			var item: Dictionary = GameData.get_item(it["kind"], it["id"])
+			parts.append("%s %s" % [item.get("name", it["id"]), GameData.KIND_NAMES.get(it["kind"], "").to_lower()])
+	if str(r["title"]) != "":
+		parts.append("Title: %s" % r["title"])
+	var info := {"level": level, "reward_text": "  ·  ".join(parts), "coins": coins, "tokens": tokens,
+		"items": items, "title": str(r["title"])}
+	level_up.emit(info)
+	return info
+
+
+## Rewards waiting at the next level (for the menu / results "next reward" preview).
+func next_level_reward_text() -> String:
+	var lvl := int(get_level_info()["level"]) + 1
+	var r: Dictionary = GameData.level_rewards(lvl)
+	var items: Array = r["items"]
+	if items.size() > 0:
+		var it: Dictionary = GameData.get_item(items[0]["kind"], items[0]["id"])
+		return "%s %s" % [it.get("name", ""), GameData.KIND_NAMES.get(items[0]["kind"], "").to_lower()]
+	if int(r["tokens"]) > 0:
+		return "Capsule token + %d Goo" % int(r["coins"])
+	return "%d Goo" % int(r["coins"])
+
+
+## For the menu's XP-bar tick-up: what the menu showed last time ({"level","xp"}), then mark current as seen.
+func consume_seen_level() -> Dictionary:
+	var p: Dictionary = Save.data["player"]
+	var seen := {"level": int(p.get("seen_level", p.get("level", 1))), "xp": int(p.get("seen_xp", p.get("xp", 0)))}
+	if seen["level"] != int(p["level"]) or seen["xp"] != int(p["xp"]):
+		p["seen_level"] = int(p["level"])
+		p["seen_xp"] = int(p["xp"])
+		Save.mark_dirty()
+	return seen
+
+
+# ================================================================================================ goal ladder
+
+## {"score": int, "text": String, "reward": int} — the next round-number score target above the best.
+func get_next_goal() -> Dictionary:
+	var claimed := int(Save.data["goals"].get("claimed", 0))
+	var rung := GameData.goal_above(maxi(Save.best_score, claimed))
+	return {"score": rung, "text": "Score %s" % GameData.format_int(rung), "reward": GameData.goal_reward(rung)}
+
+
+func _claim_goals(score: int) -> Array:
+	_ensure_meta()
+	var g: Dictionary = Save.data["goals"]
+	var claimed := int(g.get("claimed", 0))
+	var out: Array = []
+	var rung := GameData.goal_above(claimed)
+	while rung <= score:
+		var rw := GameData.goal_reward(rung)
+		Save.add_coins(rw)
+		out.append({"score": rung, "reward": rw})
+		claimed = rung
+		rung = GameData.goal_above(rung)
+	if out.size() > 0:
+		g["claimed"] = claimed
+		Save.data["stats"]["goals_beaten"] = int(Save.data["stats"].get("goals_beaten", 0)) + out.size()
+		Save.mark_dirty()
+	return out
+
+
+# ================================================================================================ goo capsule
+
+func capsule_price() -> int:
+	return GameData.CAPSULE_PRICE
+
+
+func capsule_tokens() -> int:
+	return int(Save.data.get("capsule", {}).get("tokens", 0))
+
+
+func add_capsule_tokens(n: int) -> void:
+	var c: Dictionary = Save.data["capsule"]
+	c["tokens"] = maxi(int(c.get("tokens", 0)) + n, 0)
+	Save.mark_dirty()
+
+
+## Locked items the capsule can give: coin items + capsule exclusives (never achievement/level/score rewards).
+func capsule_pool() -> Array:
+	var out: Array = []
+	for k in GameData.KINDS:
+		for it in GameData.items(k):
+			var u := str(it["unlock"])
+			if (u == "coins" or u == "capsule") and not Save.is_owned(k, it["id"]):
+				out.append({"kind": k, "id": it["id"], "rarity": it["rarity"]})
+	return out
+
+
+## Odds in percent per rarity for the current pool (rarities with nothing left are removed and renormalised).
+func capsule_odds() -> Dictionary:
+	var have := {}
+	for e in capsule_pool():
+		have[e["rarity"]] = true
+	var total := 0.0
+	for r in GameData.CAPSULE_ODDS:
+		if have.has(r):
+			total += float(GameData.CAPSULE_ODDS[r])
+	var out := {}
+	for r in GameData.RARITIES:
+		if have.has(r) and total > 0.0:
+			out[r] = float(GameData.CAPSULE_ODDS[r]) * 100.0 / total
+	return out
+
+
+func can_open_capsule(use_token: bool = false) -> bool:
+	if capsule_pool().is_empty():
+		return false
+	return capsule_tokens() > 0 if use_token else Save.coins >= capsule_price()
+
+
+## Opens a capsule paid with coins (or a token). Never a duplicate: picks a random LOCKED item, rarity-weighted.
+## Returns {"kind","id","rarity","name","paid": "coins"|"token","pity": bool} or {} if it can't be opened.
+func open_capsule(use_token: bool = false) -> Dictionary:
+	if not can_open_capsule(use_token):
+		return {}
+	var pool := capsule_pool()
+	var c: Dictionary = Save.data["capsule"]
+	var pity := int(c.get("pity", 0)) >= GameData.CAPSULE_PITY - 1
+	var odds := capsule_odds()
+	if pity and (odds.has("epic") or odds.has("legendary")):
+		odds.erase("common")
+		odds.erase("rare")
+	else:
+		pity = false
+	var total := 0.0
+	for r in odds:
+		total += float(odds[r])
+	var roll := _rng.randf() * total
+	var rarity: String = odds.keys()[odds.size() - 1]
+	for r in odds:
+		roll -= float(odds[r])
+		if roll <= 0.0:
+			rarity = r
+			break
+	var cands: Array = []
+	for e in pool:
+		if e["rarity"] == rarity:
+			cands.append(e)
+	var pick: Dictionary = cands[_rng.randi() % cands.size()]
+	# pay
+	if use_token:
+		c["tokens"] = int(c["tokens"]) - 1
+	elif not Save.spend_coins(capsule_price()):
+		return {}
+	c["opened"] = int(c.get("opened", 0)) + 1
+	c["pity"] = 0 if (rarity == "epic" or rarity == "legendary") else int(c.get("pity", 0)) + 1
+	var s: Dictionary = Save.data["stats"]
+	s["capsules_opened"] = int(s.get("capsules_opened", 0)) + 1
+	Save.own(pick["kind"], pick["id"])
+	item_unlocked.emit(pick["kind"], pick["id"])
+	if not _in_run:
+		_run_achievements = []
+		_run_unlocks = []
+	_check_achievements(false)
+	_check_collector()
+	Save.mark_dirty(true)
+	var it: Dictionary = GameData.get_item(pick["kind"], pick["id"])
+	return {"kind": pick["kind"], "id": pick["id"], "rarity": rarity, "name": it.get("name", pick["id"]),
+		"paid": "token" if use_token else "coins", "pity": pity}

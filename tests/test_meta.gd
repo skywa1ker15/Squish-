@@ -1,6 +1,8 @@
 extends SceneTree
 ## Meta tests: save round-trip, corrupt-save recovery, migration, buy/equip, missions, achievements,
-## daily challenge determinism/completion/streak, daily login reward streak.
+## daily challenge determinism/completion/streak, daily login reward streak,
+## v1.1: player level / XP, goal ladder, Goo Capsule (no dupes, coins, tokens, pity), new missions & rerolls,
+## Graphics quality setting.
 ## Run: godot --headless --path . -s res://tests/test_meta.gd
 
 const TEST_PATH := "user://test_meta_save.json"
@@ -9,6 +11,7 @@ var _fails := 0
 var Save: Node
 var Progress: Node
 var GameData: Node
+var Notify: Node
 
 
 func check(cond: bool, what: String) -> void:
@@ -24,6 +27,7 @@ func _initialize() -> void:
 	Save = root.get_node("Save")
 	Progress = root.get_node("Progress")
 	GameData = root.get_node("GameData")
+	Notify = root.get_node("Notify")
 	_cleanup_files()
 	Save.save_path = TEST_PATH
 	Save.persist = true
@@ -37,6 +41,13 @@ func _initialize() -> void:
 	test_achievements()
 	test_daily_challenge()
 	test_login_rewards()
+	test_levels()
+	test_goals()
+	test_capsule()
+	test_new_missions()
+	test_reroll()
+	test_quality()
+	test_end_run_contract()
 	_cleanup_files()
 	print("RESULT: %s (%d failures)" % ["PASS" if _fails == 0 else "FAIL", _fails])
 	quit(1 if _fails > 0 else 0)
@@ -54,7 +65,7 @@ func _date(base_unix: int, day_offset: int) -> Dictionary:
 
 
 func test_catalog() -> void:
-	check(GameData.items("skin").size() == 20, "20 skins")
+	check(GameData.items("skin").size() == 26, "26 skins (20 + 6 legendary-pattern skins)")
 	check(GameData.items("eyes").size() == 10, "10 eyes")
 	check(GameData.items("trail").size() == 10, "10 trails")
 	check(GameData.items("effect").size() == 6, "6 effects")
@@ -81,8 +92,25 @@ func test_catalog() -> void:
 			if u.begins_with("achievement:"):
 				special_ok = special_ok and not GameData.achievement_info(u.substr(12)).is_empty()
 	check(special_ok, "achievement unlocks reference real achievements")
-	check(GameData.MISSIONS.size() >= 28, "~30 mission templates (%d)" % GameData.MISSIONS.size())
-	check(GameData.ACHIEVEMENTS.size() >= 24, "~24 achievements (%d)" % GameData.ACHIEVEMENTS.size())
+	check(GameData.MISSIONS.size() >= 42, "mission templates incl. v1.1 (%d)" % GameData.MISSIONS.size())
+	check(GameData.ACHIEVEMENTS.size() >= 36, "achievements incl. v1.1 (%d)" % GameData.ACHIEVEMENTS.size())
+	var evs := {}
+	for m in GameData.MISSIONS:
+		evs[m["event"]] = true
+	var all_ev := true
+	for e in ["near_miss", "dash", "smash", "perfect", "fever", "zone", "zone_reached", "event"]:
+		all_ev = all_ev and evs.has(e)
+	check(all_ev, "missions cover near_miss/dash/smash/perfect/fever/zone/event")
+	var lvl_items := 0
+	var cap_items := 0
+	for it in GameData.items("skin"):
+		if str(it["unlock"]).begins_with("level:"):
+			lvl_items += 1
+		if it["unlock"] == "capsule":
+			cap_items += 1
+	check(lvl_items >= 3 and cap_items >= 3, "level-milestone & capsule-exclusive skins (%d, %d)" % [lvl_items, cap_items])
+	check(GameData.unlock_text(GameData.get_item("skin", "nebula")).find("Capsule") >= 0, "capsule unlock text")
+	check(GameData.unlock_text(GameData.get_item("skin", "obsidian")).find("level 10") >= 0, "level unlock text")
 	var mods_ok := true
 	for m in GameData.MODIFIER_IDS:
 		mods_ok = mods_ok and GameData.modifier_info(m)["desc"] != ""
@@ -199,6 +227,7 @@ func _set_missions(specs: Array) -> void:
 
 func test_missions() -> void:
 	Save.reset_all()
+	Progress._rng.seed = 424242   # refills are random: keep this test deterministic
 	check(Progress.get_active_missions().size() == 3, "3 active missions after reset")
 	_set_missions([["droplets_run", 30, 40], ["combo_run", 10, 35], ["games_total", 2, 35]])
 	var completed_sig := []
@@ -236,7 +265,7 @@ func test_missions() -> void:
 	# templates generate valid descriptions
 	var ok := true
 	for t in GameData.MISSIONS:
-		_set_missions([[t["id"], t["targets"][0], 10]])
+		_set_missions([[t["id"], Progress.mission_target(t, 0), 10]])
 		var pm: Dictionary = Progress.get_active_missions()[0]
 		ok = ok and str(pm["desc"]).find("%") == -1 and str(pm["desc"]).length() > 5
 	check(ok, "all mission templates format")
@@ -363,3 +392,254 @@ func test_login_rewards() -> void:
 	Progress.date_override = _date(base, 10)
 	check(Progress.daily_reward_day() == 1, "cycle restarts after day 7")
 	Progress.date_override = {}
+
+
+func _run(score: int, extra: Dictionary = {}) -> Dictionary:
+	Progress.begin_run("endless")
+	var r := {"mode": "endless", "score": score, "time": 40.0, "droplets": 20, "best_combo": 5, "coins": 0}
+	r.merge(extra, true)
+	return Progress.end_run(r)
+
+
+func test_levels() -> void:
+	Save.reset_all()
+	var li: Dictionary = Progress.get_level_info()
+	check(li.has("level") and li.has("xp") and li.has("xp_next") and li["level"] == 1 and li["xp"] == 0, "get_level_info keys %s" % str(li))
+	# curve: increasing, smooth, early levels cheap
+	var mono := true
+	for l in range(1, 60):
+		mono = mono and GameData.xp_for_level(l + 1) > GameData.xp_for_level(l)
+	check(mono, "xp curve strictly increasing")
+	check(GameData.xp_for_level(1) <= 60 and GameData.xp_for_level(2) <= 200 and GameData.xp_for_level(30) > 3000, "xp curve shape")
+	# a weak first run still reaches level 2
+	var res := _run(150, {"droplets": 3, "time": 8.0})
+	check(int(res["level"]) == 2 and res["level_ups"].size() == 1, "first run -> level 2 (%d)" % int(res["level"]))
+	check(int(res["xp_gained"]) > 0 and res["xp_breakdown"].size() > 0, "xp_gained + breakdown")
+	var lu: Dictionary = res["level_ups"][0]
+	check(lu.has("level") and lu.has("reward_text") and str(lu["reward_text"]).find("Goo") >= 0, "level-up reward text '%s'" % lu.get("reward_text", ""))
+	# typical early run: level every ~2-3 runs
+	var runs := 0
+	var start_lvl := int(Progress.get_level_info()["level"])
+	while int(Progress.get_level_info()["level"]) < start_lvl + 3 and runs < 30:
+		_run(1800, {"droplets": 45, "time": 60.0, "near_misses": 4})
+		runs += 1
+	check(runs >= 3 and runs <= 9, "early levels take ~1-3 runs each (%d runs for 3 levels)" % runs)
+	# XP from new skill keys
+	var base: Array = Progress.run_xp_breakdown({"score": 1000, "time": 30.0, "droplets": 10})
+	var skill: Array = Progress.run_xp_breakdown({"score": 1000, "time": 30.0, "droplets": 10, "near_misses": 5, "perfects": 2,
+		"smashes": 3, "fevers": 1, "zones": 3, "events": 2})
+	var sum := func(a: Array) -> int:
+		var t := 0
+		for e in a:
+			t += int(e[1])
+		return t
+	check(int(sum.call(skill)) == int(sum.call(base)) + 5 * 3 + 2 * 6 + 3 * 4 + 15 + 2 * 30 + 2 * 20, "skill/zone/event XP")
+	# rewards on every level: coins + tokens (every 3rd) + milestone cosmetics
+	Save.reset_all()
+	var c0: int = Save.coins
+	var total_need := 0
+	for l in range(1, 10):
+		total_need += GameData.xp_for_level(l)
+	var ups: Array = Progress.add_xp(total_need)
+	check(ups.size() == 9 and int(Progress.get_level_info()["level"]) == 10, "add_xp rolls over 9 levels")
+	var coins_exp := 0
+	for l in range(2, 11):
+		coins_exp += int(GameData.level_rewards(l)["coins"])
+	check(Save.coins - c0 == coins_exp, "level coins paid (%d)" % (Save.coins - c0))
+	check(Progress.capsule_tokens() >= 3, "capsule tokens from levels (%d)" % Progress.capsule_tokens())
+	check(Save.is_owned("skin", "obsidian"), "level 10 milestone skin granted")
+	var titled := false
+	for u in ups:
+		if str(u["title"]) != "":
+			titled = true
+	check(titled and GameData.level_title(10) == "Goo Guru", "new titles on milestone levels")
+	# the menu's tick-up bookkeeping
+	var seen: Dictionary = Progress.consume_seen_level()
+	check(int(seen["level"]) == 1, "seen level is the previous state")
+	seen = Progress.consume_seen_level()
+	check(int(seen["level"]) == 10, "seen level updated after consume")
+	Notify.clear_all()
+
+
+func test_goals() -> void:
+	Save.reset_all()
+	var g: Dictionary = Progress.get_next_goal()
+	check(int(g["score"]) == 1000 and int(g["reward"]) > 0 and str(g["text"]).find("1,000") >= 0, "first goal 1k %s" % str(g))
+	check(GameData.goal_above(1000) == 2500 and GameData.goal_above(7500) == 10000 and GameData.goal_above(100000) == 125000, "goal ladder")
+	var c0: int = Save.coins
+	var res := _run(5200)
+	var beaten: Array = res["goals_beaten"]
+	check(beaten.size() == 3 and int(res["goal_reward"]) == GameData.goal_reward(1000) + GameData.goal_reward(2500) + GameData.goal_reward(5000), "beating goals pays each rung once")
+	check(Save.coins - c0 >= int(res["goal_reward"]), "goal coins added")
+	check(int(res["next_goal"]["score"]) == 7500, "next goal after 5,200 is 7,500")
+	res = _run(5300)
+	check(res["goals_beaten"].is_empty(), "no double goal payout")
+	# legacy save: goals below the best are not paid retroactively
+	Save.reset_all()
+	Save.set_best_score(12000)
+	Save.data["goals"]["claimed"] = -1
+	Progress._ensure_meta()
+	check(int(Progress.get_next_goal()["score"]) == 15000, "legacy best -> next goal 15k")
+	res = _run(3000)
+	check(res["goals_beaten"].is_empty(), "legacy: no retroactive payout")
+
+
+func test_capsule() -> void:
+	Save.reset_all()
+	check(not Progress.can_open_capsule(false) and Progress.open_capsule(false).is_empty(), "capsule needs coins")
+	check(not Progress.can_open_capsule(true), "capsule needs a token")
+	var odds: Dictionary = Progress.capsule_odds()
+	var tot := 0.0
+	for r in odds:
+		tot += float(odds[r])
+	check(absf(tot - 100.0) < 0.01 and odds.has("legendary"), "odds sum to 100%% (%s)" % str(odds))
+	var pool0: Array = Progress.capsule_pool()
+	var has_excl := false
+	var has_bad := false
+	for e in pool0:
+		var u := str(GameData.get_item(e["kind"], e["id"])["unlock"])
+		has_excl = has_excl or u == "capsule"
+		has_bad = has_bad or (u != "coins" and u != "capsule")
+	check(has_excl and not has_bad, "pool = coin items + capsule exclusives only")
+	Save.add_coins(Progress.capsule_price())
+	var r: Dictionary = Progress.open_capsule(false)
+	check(not r.is_empty() and Save.coins == 0 and Save.is_owned(r["kind"], r["id"]), "coin capsule: price deducted, item owned")
+	check(r["paid"] == "coins" and int(Save.data["stats"]["capsules_opened"]) == 1, "capsule stats")
+	Progress.add_capsule_tokens(2)
+	r = Progress.open_capsule(true)
+	check(not r.is_empty() and Progress.capsule_tokens() == 1 and Save.coins == 0, "token capsule: token used, coins untouched")
+	# open everything: never a duplicate, pool shrinks by one each time
+	Save.add_coins(Progress.capsule_price() * 200)
+	var seen := {}
+	var dup := false
+	var n: int = Progress.capsule_pool().size()
+	var opened := 0
+	var pity_ok := true
+	var since_epic := 0
+	while Progress.can_open_capsule(false):
+		var rr: Dictionary = Progress.open_capsule(false)
+		var key := "%s:%s" % [rr["kind"], rr["id"]]
+		if seen.has(key):
+			dup = true
+		seen[key] = true
+		opened += 1
+		var epic_plus: bool = rr["rarity"] == "epic" or rr["rarity"] == "legendary"
+		since_epic = 0 if epic_plus else since_epic + 1
+		if since_epic >= GameData.CAPSULE_PITY and Progress.capsule_odds().has("epic"):
+			pity_ok = false
+		if opened > 200:
+			break
+	check(not dup and opened == n, "no duplicates until everything is owned (%d / %d)" % [opened, n])
+	check(pity_ok, "pity: epic+ at least every %d capsules" % GameData.CAPSULE_PITY)
+	check(Progress.capsule_pool().is_empty() and Progress.open_capsule(true).is_empty(), "complete collection: capsule refuses")
+	check(Save.data["achievements"].has("capsule_10"), "capsule achievement")
+	Notify.clear_all()
+
+
+func test_new_missions() -> void:
+	Save.reset_all()
+	_set_missions([["near_run", 5, 30], ["zone_run", 3, 40], ["fever_total", 2, 40]])
+	Progress.begin_run("endless")
+	for i in 5:
+		Progress.track("near_miss")
+	var ms: Array = Progress.get_active_missions()
+	check(ms[0]["done"], "near-miss mission completes live")
+	Progress.track("zone", 2)
+	ms = Progress.get_active_missions()
+	check(int(ms[1]["progress"]) == 2 and not ms[1]["done"], "zone mission tracks zone reached")
+	Progress.track("zone", 3)
+	Progress.track("fever")
+	ms = Progress.get_active_missions()
+	check(ms[1]["done"] and int(ms[2]["progress"]) == 1, "zone 3 reached; fever counted")
+	var res: Dictionary = Progress.end_run({"mode": "endless", "score": 900, "time": 50, "near_misses": 5, "fevers": 1,
+		"zones": 3, "smashes": 2, "perfects": 1, "dashes": 3, "events": 1})
+	var st: Dictionary = Progress.get_stats()
+	check(int(st["total_near_misses"]) == 5 and int(st["total_fevers"]) == 1 and int(st["best_zone"]) == 3, "new stats from run")
+	check(int(st["total_zones"]) == 2 and int(st["total_smashes"]) == 2 and int(st["total_perfects"]) == 1 and int(st["total_events"]) == 1, "zone/smash/perfect/event stats")
+	check(res["missions"].size() == 2, "end_run lists the 2 completed missions")
+	# reconciliation from the run summary alone (game didn't call track)
+	_set_missions([["smash_run", 3, 30], ["perfect_run", 2, 30], ["event_run", 1, 30]])
+	Progress.begin_run("endless")
+	res = Progress.end_run({"mode": "endless", "score": 100, "smashes": 3, "perfects": 2, "events": 1})
+	check(res["missions"].size() == 3, "smash/perfect/event missions reconcile at end_run")
+	# availability: new mechanics only once seen
+	Save.reset_all()
+	var t_zone: Dictionary = GameData.mission_template("zone_run")
+	var t_near: Dictionary = GameData.mission_template("near_run")
+	check(not Progress._template_available(t_zone) and not Progress._template_available(t_near), "new player: no zone / near-miss missions yet")
+	Save.data["stats"]["total_zones"] = 1
+	Save.data["stats"]["games_played"] = 5
+	check(Progress._template_available(t_zone) and Progress._template_available(t_near), "offered once seen")
+	# high-score challenge scales with the best
+	Save.set_best_score(10000)
+	var t_best: Dictionary = GameData.mission_template("best_challenge")
+	check(Progress.mission_target(t_best, 2) == 9500 and Progress.mission_target(t_best, 3) == 11000, "best-score challenge targets")
+	# achievements for the new stats
+	Save.reset_all()
+	Progress.begin_run("endless")
+	for i in 100:
+		Progress.track("near_miss")
+	check(Save.data["achievements"].has("near_100"), "near-miss achievement unlocks live")
+	Progress.end_run({"mode": "endless", "score": 10, "zones": 3})
+	check(Save.data["achievements"].has("zone_3"), "zone achievement")
+	Notify.clear_all()
+
+
+func test_reroll() -> void:
+	Save.reset_all()
+	var base := Time.get_unix_time_from_datetime_dict({"year": 2027, "month": 3, "day": 10, "hour": 12})
+	Progress.date_override = _date(base, 0)
+	_set_missions([["droplets_run", 30, 30], ["combo_run", 10, 35], ["games_total", 2, 35]])
+	check(Progress.can_reroll_mission(), "free reroll available")
+	var before: Array = Progress.get_active_missions()
+	var m: Dictionary = Progress.reroll_mission(1)
+	var after: Array = Progress.get_active_missions()
+	check(not m.is_empty() and after[1]["id"] != before[1]["id"] and after[0]["id"] == before[0]["id"], "reroll replaces only that mission")
+	var ids := {}
+	for x in after:
+		ids[x["id"]] = true
+	check(ids.size() == 3, "reroll keeps missions distinct")
+	check(not Progress.can_reroll_mission() and Progress.reroll_mission(0).is_empty(), "only one free reroll per day")
+	Progress.date_override = _date(base, 1)
+	check(Progress.can_reroll_mission(), "reroll refreshes the next day")
+	Save.data["missions"]["active"][2]["done"] = true
+	check(Progress.reroll_mission(2).is_empty(), "completed missions can't be rerolled")
+	Progress.begin_run("endless")
+	check(not Progress.can_reroll_mission(), "no reroll during a run")
+	Progress.end_run({"mode": "endless", "score": 1})
+	Progress.date_override = {}
+
+
+func test_quality() -> void:
+	Save.reset_all()
+	check(Save.get_setting("quality") == "auto" and Tuning.quality == 2, "default Graphics = auto -> quality 2")
+	Save.set_setting("quality", "low")
+	check(Tuning.quality == 0, "low -> 0")
+	Save.set_setting("quality", "medium")
+	check(Tuning.quality == 1, "medium -> 1")
+	Save.set_setting("quality", "high")
+	check(Tuning.quality == 2, "high -> 2")
+	Save.set_setting("quality", "auto")
+	check(Tuning.quality == 2 and Save.is_quality_auto(), "auto -> 2")
+	Save.set_setting("quality", "low")
+	Save.flush()
+	Tuning.quality = 2
+	Save.load_game()
+	Save.apply_quality()
+	check(Save.get_setting("quality") == "low" and Tuning.quality == 0, "quality persists across reload")
+	Save.reset_all()
+	check(Save.get_setting("quality") == "low", "reset keeps settings")
+	Save.set_setting("quality", "auto")
+
+
+func test_end_run_contract() -> void:
+	Save.reset_all()
+	var res := _run(2600, {"near_misses": 3})
+	var keys := ["coins_total", "new_best", "best", "missions", "achievements", "unlocks", "daily_reward", "xp_gained", "level",
+		"level_ups", "next_goal", "xp", "xp_next", "level_before", "xp_before", "xp_next_before", "xp_breakdown", "goals_beaten", "goal_reward"]
+	var ok := true
+	for k in keys:
+		ok = ok and res.has(k)
+	check(ok, "end_run result has all keys")
+	check(res["next_goal"].has("score") and res["next_goal"].has("text"), "next_goal {score,text}")
+	Notify.clear_all()

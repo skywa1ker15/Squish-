@@ -47,7 +47,7 @@ var _host: Node
 
 const SCREENS := ["menu", "collection", "themes", "missions", "stats", "settings", "daily"]
 const MENU_TARGETS := {"settings": "settings", "play": "game", "daily": "daily", "collection": "collection",
-	"themes": "themes", "missions": "missions", "stats": "stats"}
+	"themes": "themes", "missions": "missions", "stats": "stats", "goals": "missions"}
 
 
 func _frames(n: int) -> void:
@@ -220,8 +220,106 @@ func _run_screens() -> void:
 	ms.tab_bar.select(1, true)
 	await _frames(2)
 	_check(ms.tab_bar.current == 1, "missions -> achievements tab")
+	await _test_v11()
 	Router.goto("menu")
 	await _frames(5)
+
+
+func _wait(sec: float) -> void:
+	await root.get_tree().create_timer(sec, true, false, true).timeout
+
+
+func _overlay() -> Node:
+	var ds: Array = root.get_tree().get_nodes_in_group("ui_dialog")
+	return ds[0] if ds.size() > 0 else null
+
+
+## v1.1 meta UI: capsule machine, level badge, goal card, mission reroll, Graphics setting.
+func _test_v11() -> void:
+	var GD: Node = root.get_node("GameData")
+	# --- capsule with coins: price deducted, reveal plays, back closes reveal then overlay
+	Save.reset_all()
+	Notify.clear_all()
+	Save.add_coins(Progress.capsule_price())
+	var menu := await _fresh("menu")
+	var cb: BaseButton = menu.get_buttons()["capsule"]
+	_check(cb != null and cb.is_visible_in_tree(), "menu has the capsule machine")
+	cb.pressed.emit()
+	await _frames(3)
+	var ov := _overlay()
+	_check(ov != null and ov.has_method("cancel") and ov.open_button != null, "capsule overlay opens")
+	var owned0: int = Save.owned_count()
+	ov.open_button.pressed.emit()
+	await _frames(2)
+	_check(Save.coins == 0 and Save.owned_count() == owned0 + 1 and not ov.last_result.is_empty(), "capsule: coins spent, new item owned")
+	await _wait(3.6)
+	var reveal_buttons := 0
+	for b in ov.find_children("*", "Button", true, false):
+		if (b as Button).text == "AWESOME!" or (b as Button).text == "AGAIN":
+			reveal_buttons += 1
+	_check(reveal_buttons == 1, "capsule reveal shows the item + buttons")
+	Router.handle_back()
+	await _frames(4)
+	_check(_overlay() == ov and not ov._busy, "back on the reveal returns to the machine")
+	Router.handle_back()
+	await _wait(0.4)
+	_check(_overlay() == null, "back closes the capsule overlay")
+	# --- token capsule: coins untouched
+	Progress.add_capsule_tokens(1)
+	menu = await _fresh("menu")
+	menu.get_buttons()["capsule"].pressed.emit()
+	await _frames(3)
+	ov = _overlay()
+	_check(ov.token_button.visible, "token button shown when tokens > 0")
+	ov.token_button.pressed.emit()
+	await _frames(2)
+	_check(Progress.capsule_tokens() == 0 and Save.coins == 0 and Save.owned_count() == owned0 + 2, "capsule: token used")
+	# --- not enough Goo: nothing happens
+	await _wait(3.6)
+	Router.handle_back()
+	await _frames(3)
+	var oc: int = Save.owned_count()
+	ov.open_button.pressed.emit()
+	await _frames(3)
+	_check(Save.owned_count() == oc and not ov._busy, "capsule refused without Goo")
+	Notify.clear_all()
+	# --- level badge opens the level road; goal card -> missions
+	menu = await _fresh("menu")
+	menu.get_buttons()["level"].pressed.emit()
+	await _frames(3)
+	_check(root.get_tree().get_nodes_in_group("ui_dialog").size() == 1, "level badge opens level rewards")
+	Router.handle_back()
+	await _frames(12)
+	menu = await _fresh("menu")
+	menu.get_buttons()["goals"].pressed.emit()
+	await _frames(3)
+	_check(Router.current_name == "missions", "goal card -> missions")
+	# --- mission reroll (once a day)
+	Save.data["missions"]["reroll_day"] = -100
+	var msn := await _fresh("missions")
+	_check(msn.reroll_buttons.size() > 0, "reroll buttons shown")
+	var before: Array = Progress.get_active_missions()
+	var idx: int = msn.reroll_buttons.keys()[0]
+	(msn.reroll_buttons[idx] as BaseButton).pressed.emit()
+	await _frames(3)
+	var after: Array = Progress.get_active_missions()
+	_check(after[idx]["id"] != before[idx]["id"] and msn.reroll_buttons.is_empty(), "reroll swaps a mission, then hides")
+	Notify.clear_all()
+	# --- Graphics setting
+	var st := await _fresh("settings")
+	_check(st.segments.has("quality"), "settings has Graphics")
+	st.segments["quality"].select(1, true)
+	_check(Save.get_setting("quality") == "low" and Tuning.quality == 0, "Graphics LOW applies immediately")
+	st.segments["quality"].select(2, true)
+	_check(Save.get_setting("quality") == "medium" and Tuning.quality == 1, "Graphics MEDIUM")
+	st.segments["quality"].select(0, true)
+	_check(Save.get_setting("quality") == "auto" and Tuning.quality == 2, "Graphics AUTO")
+	# --- menu level/XP tick-up survives a big jump
+	Progress.add_xp(5000)
+	menu = await _fresh("menu")
+	await _wait(0.5)
+	_check(menu.level_badge.level >= 1, "menu level badge animates level-ups")
+	Notify.clear_all()
 
 
 func GameData_items(kind: String) -> int:

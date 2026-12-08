@@ -30,6 +30,24 @@ func _initialize() -> void:
 		Save.data["stats"]["total_time"] = 3921.0
 		Save.data["stats"]["longest_run"] = 141.0
 		Save.data["stats"]["deaths_by_cause"] = {"spinner": 9, "blade": 7, "laser": 5, "crushed": 3, "magnet": 2}
+		Save.data["stats"]["total_near_misses"] = 312
+		Save.data["stats"]["total_zones"] = 14
+		Save.data["stats"]["best_zone"] = 4
+		Save.data["player"] = {"level": 7, "xp": 240, "total_xp": 3100, "seen_level": 6, "seen_xp": 300}
+		Save.data["capsule"]["tokens"] = 2
+		Save.data["daily"]["streak"] = 3
+		var Progress = root.get_node("Progress")
+		Progress.date_override = {}
+		Save.data["daily"]["last_completed_day"] = Progress._day_number(Time.get_date_dict_from_system()) - 1
+		Save.data["goals"]["claimed"] = 5000
+		var act: Array = Save.data["missions"]["active"]
+		if act.size() == 3:
+			act[0]["progress"] = int(act[0]["target"])
+			act[0]["done"] = true
+			act[1]["progress"] = int(act[1]["target"]) / 2
+		Progress.refresh_unlocks()
+		root.get_node("Notify").clear_all()
+		Save.coins = 2500
 	var host := Node.new()
 	root.add_child(host)
 	Router.set_host(host)
@@ -41,6 +59,36 @@ func _initialize() -> void:
 	var frames := int(OS.get_environment("FRAMES")) if OS.get_environment("FRAMES") != "" else 45
 	for f in frames:
 		await process_frame
+	if OS.get_environment("NOTIFY") == "":
+		root.get_node("Notify").clear_all()
+	if OS.get_environment("CAPSULE") != "":
+		# open the capsule machine overlay; CAPSULE=spin also runs the reveal (FRAMES2 frames later)
+		var menu = Router.current
+		menu.get_buttons()["capsule"].pressed.emit()
+		for f in 40:
+			await process_frame
+		if OS.get_environment("CAPSULE") == "spin":
+			var ov = root.get_tree().get_nodes_in_group("ui_dialog")[0]
+			ov.open_button.pressed.emit()
+			var f2 := int(OS.get_environment("FRAMES2")) if OS.get_environment("FRAMES2") != "" else 200
+			var seq := int(OS.get_environment("SEQ")) if OS.get_environment("SEQ") != "" else 0
+			for f in f2:
+				await process_frame
+				if seq > 0 and f % seq == 0:
+					root.get_texture().get_image().save_png(out.get_basename() + "_%03d.png" % f)
+	if OS.get_environment("DIALOG") != "":
+		var menu2 = Router.current
+		menu2.get_buttons()[OS.get_environment("DIALOG")].pressed.emit()
+		for f in 40:
+			await process_frame
+	if OS.get_environment("TOASTS") != "":
+		# preview the compact in-game toasts (pretend the game screen is current)
+		Router.current_name = "game"
+		var N = root.get_node("Notify")
+		N.mission_complete("Pull off 8 near misses in one run", 35)
+		N.achievement("Daredevil", "Pull off 100 near misses  ·  +100 Goo")
+		for f in 30:
+			await process_frame
 	if OS.get_environment("BACK") != "":
 		Router.handle_back()
 		for f in 30:

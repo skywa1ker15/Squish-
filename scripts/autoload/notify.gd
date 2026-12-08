@@ -69,14 +69,101 @@ func mission_complete(desc: String, reward: int) -> void:
 	_pump()
 
 
+## Out-of-run toasts announce a level reached (menus, capsule...).
+func level_up(level: int, reward_text: String) -> void:
+	Audio.play_sfx("level_up")
+	_queue.append({"title": "Level %d!" % level, "sub": reward_text, "color": GameData.level_color(level), "icon": "star",
+		"badge": "LEVEL UP"})
+	_pump()
+
+
+## During gameplay toasts become compact pills placed below the HUD's top bar (score / hearts / combo).
+## Game may adjust this (e.g. to sit right under its HUD top bar).
+var game_top_y := 262.0
+const GAME_MAX_VISIBLE := 2
+
+
 func _top_y() -> float:
 	var m := UiKit.safe_margins(get_viewport())
+	if _in_game():
+		return game_top_y + m.y
 	return 24.0 + m.y
 
 
 func _pump() -> void:
-	while _active.size() < MAX_VISIBLE and _queue.size() > 0:
-		_show_toast(_queue.pop_front())
+	var cap := GAME_MAX_VISIBLE if _in_game() else MAX_VISIBLE
+	while _active.size() < cap and _queue.size() > 0:
+		var spec: Dictionary = _queue.pop_front()
+		if _in_game():
+			_show_pill(spec)
+		else:
+			_show_toast(spec)
+
+
+## Compact in-game toast: small rounded pill (icon disc + one line), translucent, never blocks input.
+func _show_pill(spec: Dictionary) -> void:
+	var col: Color = spec["color"]
+	var p := PanelContainer.new()
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(1, 1, 1, 0.92)
+	sb.set_corner_radius_all(40)
+	sb.border_color = col
+	sb.border_width_bottom = 5
+	sb.shadow_color = Color(0.3, 0.05, 0.25, 0.18)
+	sb.shadow_size = 8
+	sb.shadow_offset = Vector2(0, 4)
+	sb.content_margin_left = 8
+	sb.content_margin_right = 22
+	sb.content_margin_top = 6
+	sb.content_margin_bottom = 9
+	sb.anti_aliasing_size = 1.2
+	p.add_theme_stylebox_override("panel", sb)
+	p.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var hb := HBoxContainer.new()
+	hb.add_theme_constant_override("separation", 12)
+	hb.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	p.add_child(hb)
+	var disc := PanelContainer.new()
+	var dsb := StyleBoxFlat.new()
+	dsb.bg_color = col
+	dsb.set_corner_radius_all(30)
+	dsb.set_content_margin_all(7)
+	dsb.anti_aliasing_size = 1.2
+	disc.add_theme_stylebox_override("panel", dsb)
+	disc.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	disc.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	var ic := UiIcon.make(spec["icon"], 34, Color.WHITE)
+	disc.add_child(ic)
+	hb.add_child(disc)
+	var title := str(spec["title"])
+	var t := UiKit.label(title, 26, UiKit.C_TEXT)
+	t.add_theme_font_override("font", UiKit.font(700))
+	t.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	hb.add_child(t)
+	var sub := str(spec.get("sub", ""))
+	if sub != "":
+		var s := UiKit.label(sub, 22, UiKit.C_MUTED)
+		s.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		s.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+		s.clip_text = true
+		var tw0 := UiKit.font(700).get_string_size(title, HORIZONTAL_ALIGNMENT_LEFT, -1, 26).x
+		s.custom_minimum_size = Vector2(clampf(540.0 - tw0, 80.0, 380.0), 0)
+		hb.add_child(s)
+	_toast_root.add_child(p)
+	p.reset_size()
+	var vw := get_viewport().get_visible_rect().size.x
+	p.position = Vector2((vw - p.size.x) * 0.5, _top_y())
+	p.pivot_offset = p.size * 0.5
+	p.scale = Vector2(0.5, 0.5)
+	p.modulate.a = 0.0
+	var pt := p.create_tween().set_parallel(true)
+	pt.tween_property(p, "scale", Vector2.ONE, 0.4).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	pt.tween_property(p, "modulate:a", 1.0, 0.15)
+	_active.append(p)
+	_layout_toasts()
+	var tw := p.create_tween()
+	tw.tween_interval(2.0 if _queue.size() < 2 else 1.3)
+	tw.tween_callback(func() -> void: _dismiss(p))
 
 
 func _show_toast(spec: Dictionary) -> void:
@@ -162,7 +249,7 @@ func _layout_toasts() -> void:
 		var pc := p as Control
 		var tw := pc.create_tween()
 		tw.tween_property(pc, "position", Vector2((vw - pc.size.x) * 0.5, y), 0.45).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-		y += pc.size.y + 14.0
+		y += pc.size.y + (8.0 if _in_game() else 14.0)
 
 
 func _dismiss(p: Control) -> void:
@@ -170,7 +257,10 @@ func _dismiss(p: Control) -> void:
 		return
 	_active.erase(p)
 	var tw := p.create_tween().set_parallel(true)
-	tw.tween_property(p, "position:y", p.position.y - 60.0, 0.25).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_IN)
+	if _in_game():
+		tw.tween_property(p, "scale", Vector2(0.7, 0.7), 0.2).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_IN)
+	else:
+		tw.tween_property(p, "position:y", p.position.y - 60.0, 0.25).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_IN)
 	tw.tween_property(p, "modulate:a", 0.0, 0.25)
 	tw.chain().tween_callback(p.queue_free)
 	_layout_toasts()

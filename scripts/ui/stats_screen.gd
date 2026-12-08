@@ -50,6 +50,14 @@ func _build() -> void:
 		["bolt", "Daily streak", "%d days" % int(s.get("daily_streak", 0)), UiKit.C_CORAL],
 		["star", "Best daily", UiKit.fmt(int(s.get("best_daily_score", 0))), UiKit.C_LEMON.darkened(0.1)],
 		["shirt", "Cosmetics", "%d / %d" % [int(s.get("items_owned", 0)), _catalog_size()], UiKit.C_PINK],
+		["crown", "Player level", "Lv %d" % int(s.get("player_level", 1)), GameData.level_color(int(s.get("player_level", 1)))],
+		["star", "Total XP", UiKit.fmt(int(s.get("total_xp", 0))), UiKit.C_GRAPE],
+		["bolt", "Near misses", UiKit.fmt(int(s.get("total_near_misses", 0))), UiKit.C_SKY],
+		["target", "Perfect squeezes", UiKit.fmt(int(s.get("total_perfects", 0))), UiKit.C_MINT],
+		["skull", "Smashes", UiKit.fmt(int(s.get("total_smashes", 0))), UiKit.C_CORAL],
+		["flame", "Fevers", UiKit.fmt(int(s.get("total_fevers", 0))), Color("ff7a2f")],
+		["flag", "Best zone", "Zone %d" % int(s.get("best_zone", 1)), UiKit.C_PINK],
+		["capsule", "Capsules opened", UiKit.fmt(int(s.get("capsules_opened", 0))), UiKit.C_GRAPE],
 	]
 	var grid := GridContainer.new()
 	grid.columns = 2

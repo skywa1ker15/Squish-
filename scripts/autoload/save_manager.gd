@@ -17,7 +17,8 @@ var data: Dictionary = {}
 var coins: int = 0
 var best_score: int = 0
 ## Settings keys: music_volume (0..1, 0.8), sfx_volume (0..1, 0.9), vibration (true), screen_shake (true),
-## sensitivity (0.6..1.6, 1.0), left_handed (false), show_fps (false)
+## sensitivity (0.6..1.6, 1.0), left_handed (false), show_fps (false),
+## quality ("auto" | "low" | "medium" | "high", "auto") -> Tuning.quality 0/1/2 (auto starts at 2; the game adapts it)
 
 var save_path := "user://squish_save.json"
 ## Set false in tests to keep everything in memory.
@@ -30,7 +31,7 @@ var _flush_timer := 0.0
 
 static func default_settings() -> Dictionary:
 	return {"music_volume": 0.8, "sfx_volume": 0.9, "vibration": true, "screen_shake": true,
-		"sensitivity": 1.0, "left_handed": false, "show_fps": false}
+		"sensitivity": 1.0, "left_handed": false, "show_fps": false, "quality": "auto"}
 
 
 static func default_stats() -> Dictionary:
@@ -41,6 +42,9 @@ static func default_stats() -> Dictionary:
 		"coins_earned": 0, "daily_completed": 0, "daily_streak": 0, "best_daily_score": 0,
 		"total_multis": 0, "total_hearts": 0, "total_squeezes": 0, "total_bounces": 0, "total_safe_zones": 0,
 		"total_merges": 0, "best_no_hit": 0, "coins_spent": 0, "items_owned": 0, "login_streak": 0,
+		# v1.1
+		"total_near_misses": 0, "total_dashes": 0, "total_smashes": 0, "total_perfects": 0, "total_fevers": 0,
+		"total_zones": 0, "best_zone": 1, "total_events": 0, "capsules_opened": 0, "total_xp": 0, "goals_beaten": 0,
 	}
 
 
@@ -63,6 +67,12 @@ static func default_data() -> Dictionary:
 		"achievements": {},
 		"daily": {"completed_key": "", "last_completed_day": -100, "streak": 0, "best_key": "", "best_today": 0},
 		"login": {"last_day": -100, "day": 0, "claims": 0},
+		# player level: xp is progress inside the current level; seen_* = what the menu last animated to
+		"player": {"level": 1, "xp": 0, "total_xp": 0, "seen_level": 1, "seen_xp": 0},
+		# capsule machine: tokens (earned from levels), pity counter (capsules since the last epic+)
+		"capsule": {"tokens": 0, "opened": 0, "pity": 0},
+		# goal ladder: highest rung already rewarded (-1 = not initialised yet -> set from best score)
+		"goals": {"claimed": -1},
 		"created": int(Time.get_unix_time_from_system()),
 	}
 
@@ -70,6 +80,8 @@ static func default_data() -> Dictionary:
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	load_game()
+	data_reset.connect(apply_quality)
+	apply_quality()
 
 
 func _process(delta: float) -> void:
@@ -306,7 +318,36 @@ func set_setting(key: String, value: Variant) -> void:
 		return
 	data["settings"][key] = value
 	mark_dirty()
+	if key == "quality":
+		apply_quality()
 	settings_changed.emit(key, value)
+
+
+const QUALITY_OPTIONS := ["auto", "low", "medium", "high"]
+
+
+## "auto" | "low" | "medium" | "high" -> Tuning.quality tier (auto starts at high; the game adapts it at runtime).
+static func quality_tier(setting: String) -> int:
+	match setting:
+		"low":
+			return 0
+		"medium":
+			return 1
+	return 2
+
+
+func quality_setting() -> String:
+	var q := str(get_setting("quality", "auto"))
+	return q if QUALITY_OPTIONS.has(q) else "auto"
+
+
+func is_quality_auto() -> bool:
+	return quality_setting() == "auto"
+
+
+## Applies the saved Graphics option to Tuning.quality immediately.
+func apply_quality() -> void:
+	Tuning.quality = quality_tier(quality_setting())
 
 
 # ------------------------------------------------------------------------------------------------ coins

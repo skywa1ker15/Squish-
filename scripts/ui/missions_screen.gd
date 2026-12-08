@@ -1,5 +1,6 @@
 extends "res://scripts/ui/screen_base.gd"
-## Missions (3 active, progress bars, rewards) + Achievements tab (progress, rewards, cosmetic unlocks).
+## Missions (next score goal, 3 active missions with progress bars & rewards, one free reroll per day) +
+## Achievements tab (progress, rewards, cosmetic unlocks).
 
 const TabBarScript := preload("res://scripts/ui/tab_bar.gd")
 const BarScript := preload("res://scripts/ui/candy_bar.gd")
@@ -7,6 +8,8 @@ const BarScript := preload("res://scripts/ui/candy_bar.gd")
 const ICON_COLORS := [Color("ff6fa8"), Color("5ab8ff"), Color("9b6bff")]
 
 var tab_bar: PanelContainer
+## Test hook: reroll buttons of the visible mission cards (index -> Button).
+var reroll_buttons := {}
 var _list: VBoxContainer
 
 
@@ -37,12 +40,17 @@ func _show() -> void:
 
 
 func _show_missions() -> void:
+	reroll_buttons = {}
+	var goal := _goal_card()
+	_list.add_child(goal)
+	UiKit.pop_in(goal, 0.03)
 	var ms: Array = Progress.get_active_missions()
 	var i := 0
+	var can_reroll: bool = Progress.can_reroll_mission()
 	for m in ms:
-		var card := _mission_card(m, ICON_COLORS[i % ICON_COLORS.size()])
+		var card := _mission_card(m, ICON_COLORS[i % ICON_COLORS.size()], i, can_reroll)
 		_list.add_child(card)
-		UiKit.pop_in(card, 0.06 + i * 0.07)
+		UiKit.pop_in(card, 0.08 + i * 0.07)
 		i += 1
 	var info := UiKit.panel(Color(1, 1, 1, 0.55), 36, 26)
 	var hb := HBoxContainer.new()
@@ -51,7 +59,9 @@ func _show_missions() -> void:
 	var ic := UiIcon.make("info", 56, UiKit.C_GRAPE)
 	ic.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	hb.add_child(ic)
-	var l := UiKit.label("Missions pay out Goo the moment you finish them. Completed missions are replaced after each run.", 25, UiKit.C_TEXT)
+	var tip := "Missions pay out Goo the moment you finish them. Completed missions are replaced after each run."
+	tip += " Tap the dice to swap a mission (1 free swap per day)." if can_reroll else " Next free swap tomorrow."
+	var l := UiKit.label(tip, 25, UiKit.C_TEXT)
 	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	l.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	hb.add_child(l)
@@ -64,7 +74,50 @@ func _show_missions() -> void:
 	UiKit.pop_in(done, 0.36)
 
 
-func _mission_card(m: Dictionary, tint: Color) -> Control:
+func _goal_card() -> Control:
+	var goal: Dictionary = Progress.get_next_goal()
+	var p := UiKit.panel(Color("fff8e1"), 40, 24)
+	var hb := HBoxContainer.new()
+	hb.add_theme_constant_override("separation", 20)
+	p.add_child(hb)
+	hb.add_child(_icon_disc("trophy", Color("ffb31a"), 96))
+	var vb := VBoxContainer.new()
+	vb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	vb.add_theme_constant_override("separation", 8)
+	hb.add_child(vb)
+	var top := HBoxContainer.new()
+	vb.add_child(top)
+	var k := UiKit.label("NEXT GOAL", 20, Color("e39a12"))
+	k.add_theme_font_override("font", UiKit.font(700))
+	k.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	top.add_child(k)
+	top.add_child(UiKit.price_tag(int(goal["reward"]), 26, UiKit.C_TEXT))
+	var d := UiKit.label("%s in one run" % goal["text"], 30, UiKit.C_TEXT)
+	d.add_theme_font_override("font", UiKit.font(700))
+	vb.add_child(d)
+	var bar: Control = BarScript.new()
+	bar.custom_minimum_size = Vector2(0, 34)
+	bar.max_value = float(goal["score"])
+	bar.value = float(Save.best_score)
+	bar.fill_color = Color("ffc531")
+	bar.text_override = "BEST %s" % UiKit.fmt(Save.best_score)
+	vb.add_child(bar)
+	bar.animate_in(0.2)
+	return p
+
+
+func _reroll(index: int) -> void:
+	var m: Dictionary = Progress.reroll_mission(index)
+	if m.is_empty():
+		Audio.play_sfx("error")
+		return
+	Audio.play_sfx("whoosh", 1.2)
+	Audio.haptic("light")
+	Notify.toast("New mission: %s" % m["desc"], UiKit.C_MINT, "dice")
+	_show()
+
+
+func _mission_card(m: Dictionary, tint: Color, index: int = -1, can_reroll: bool = false) -> Control:
 	var done := bool(m.get("done", false))
 	var p := UiKit.panel(Color(1, 1, 1, 0.96), 40, 26)
 	var hb := HBoxContainer.new()
@@ -84,6 +137,12 @@ func _mission_card(m: Dictionary, tint: Color) -> Control:
 	top.add_child(k)
 	var rw := UiKit.price_tag(int(m.get("reward", 0)), 26, UiKit.C_TEXT)
 	top.add_child(rw)
+	if can_reroll and not done and index >= 0:
+		var rb := UiKit.icon_button("dice", "secondary", 64)
+		rb.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		rb.pressed.connect(_reroll.bind(index))
+		top.add_child(rb)
+		reroll_buttons[index] = rb
 	var d := UiKit.label(str(m.get("desc", "")), 30, UiKit.C_TEXT)
 	d.add_theme_font_override("font", UiKit.font(700))
 	d.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART

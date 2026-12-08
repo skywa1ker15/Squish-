@@ -3,12 +3,13 @@ extends Control
 ## Vector icons drawn with _draw (no image assets). Icons:
 ## pause, play, back, home, restart, settings, star, coin, heart, lock, check, music, sound, vibrate, trophy,
 ## calendar, palette, shirt, chart, split, squeeze, gift, close, drop, eye, sparkle, flag, target, clock, bolt
-## (+ plus, info, skull, sound_off, music_off)
+## (+ plus, info, skull, sound_off, music_off, flame, capsule, dice, crown)
 ## All geometry is built in pixel space (no scaled transforms) so antialiased edges stay crisp at any size.
 
 const ICONS := ["pause", "play", "back", "home", "restart", "settings", "star", "coin", "heart", "lock", "check",
 	"music", "sound", "vibrate", "trophy", "calendar", "palette", "shirt", "chart", "split", "squeeze", "gift",
-	"close", "drop", "eye", "sparkle", "flag", "target", "clock", "bolt", "plus", "info", "skull", "sound_off", "music_off"]
+	"close", "drop", "eye", "sparkle", "flag", "target", "clock", "bolt", "plus", "info", "skull", "sound_off", "music_off",
+	"flame", "capsule", "dice", "crown"]
 
 var icon := "star":
 	set(v):
@@ -394,8 +395,47 @@ func _draw_icon() -> void:
 				_disc(_p(0.63, 0.46), 0.085 * _s, d)
 				_stroke(_pts([0.44, 0.72, 0.44, 0.8]), 0.04 * _s, d)
 				_stroke(_pts([0.56, 0.72, 0.56, 0.8]), 0.04 * _s, d)
+		"flame":
+			_fill(_flame_pts(0.3, 0.68, 0.15, 0.2, -0.6), c)
+			_fill(_flame_pts(0.56, 0.62, 0.28, 0.3, 0.9), c)
+			if not _flat:
+				_fill(_flame_pts(0.55, 0.72, 0.13, 0.12, 0.5), d)
+		"capsule":
+			_disc(_p(0.5, 0.5), 0.4 * _s, c)
+			if not _flat:
+				var hp := PackedVector2Array()
+				for i in 25:
+					var a := PI + PI * i / 24.0
+					hp.append(_p(0.5, 0.5) + Vector2(cos(a), sin(a)) * 0.4 * _s)
+				_fill(hp, d)
+				_stroke(_pts([0.1, 0.5, 0.9, 0.5]), 0.07 * _s, c)
+				_disc(_p(0.36, 0.33), 0.06 * _s, Color(1, 1, 1, 0.8 * c.a))
+		"dice":
+			_rrect(0.14, 0.14, 0.86, 0.86, 0.16, c)
+			if not _flat:
+				for q in [[0.32, 0.32], [0.68, 0.32], [0.5, 0.5], [0.32, 0.68], [0.68, 0.68]]:
+					_disc(_p(q[0], q[1]), 0.075 * _s, d)
+		"crown":
+			_round_poly([0.12, 0.3, 0.32, 0.5, 0.5, 0.2, 0.68, 0.5, 0.88, 0.3, 0.8, 0.78, 0.2, 0.78], 0.06, c)
+			if not _flat:
+				_disc(_p(0.5, 0.6), 0.06 * _s, d)
 		_:
 			_disc(_p(0.5, 0.5), 0.35 * _s, c)
+
+
+func _flame_pts(cx: float, cy: float, r: float, tip: float, lean: float = 0.2) -> PackedVector2Array:
+	var pts := PackedVector2Array()
+	for i in 40:
+		var a := TAU * i / 40.0
+		var sa := sin(a)
+		var x := cx + cos(a) * r
+		var y := cy + sa * r
+		if sa < 0.0:
+			var u := -sa
+			y = cy - u * r - pow(u, 4.0) * tip
+			x += u * u * u * r * lean
+		pts.append(_p(x, y))
+	return pts
 
 
 func _four_star(c: Vector2, r: float) -> PackedVector2Array:

@@ -2,7 +2,9 @@ extends Node
 ## Autoload "GameData" — static catalog of cosmetics, missions, achievements, daily modifiers.
 ##
 ## Item dictionaries (all kinds): {"id", "name", "price": int (coins, 0 = free/default),
-##   "unlock": "default" | "coins" | "achievement:<id>" | "daily_streak:<n>" | "best_score:<n>", "rarity": "common|rare|epic|legendary"}
+##   "unlock": "default" | "coins" | "achievement:<id>" | "daily_streak:<n>" | "best_score:<n>" | "level:<n>" | "capsule",
+##   "rarity": "common|rare|epic|legendary"}
+## "capsule" items are exclusive to the Goo Capsule machine; "level:<n>" items are player-level rewards.
 ## kind "skin" adds:  "base": Color, "secondary": Color, "pattern": String, "gloss": 0..1, "translucency": 0..1, "glow": 0..1
 ##     patterns: solid, gradient, stripes, dots, stars, swirl, galaxy, rainbow, marble, checker, hearts, lava, glitter
 ## kind "eyes" adds:   "style": same as id
@@ -49,6 +51,13 @@ const _SKINS := [
 	["magma", "Magma Melt", "epic", 0, "best_score:10000", "ff5a1f", "ffd23f", "lava", 0.80, 0.20, 0.55],
 	["aurora", "Aurora Swirl", "legendary", 0, "daily_streak:5", "7affd6", "b48cff", "swirl", 0.95, 0.45, 0.3],
 	["golden", "Golden Goo", "legendary", 3000, "coins", "ffc933", "fff3b0", "glitter", 1.0, 0.25, 0.4],
+	# v1.1: animated legendary patterns, earned through player levels and the Goo Capsule (never sold for money)
+	["obsidian", "Obsidian Vein", "epic", 0, "level:10", "241c33", "f5c565", "marble", 0.95, 0.2, 0.15],
+	["rosequartz", "Rose Quartz", "epic", 0, "capsule", "ffb3d1", "ffffff", "marble", 1.0, 0.5, 0.1],
+	["nebula", "Nebula Dream", "legendary", 0, "capsule", "160d3d", "3df5ff", "galaxy", 0.95, 0.3, 0.5],
+	["inferno", "Inferno Core", "legendary", 0, "capsule", "5c0a24", "ffb01f", "lava", 0.85, 0.2, 0.65],
+	["prism", "Prism Pop", "legendary", 0, "level:20", "8ff0ff", "ff8ad8", "rainbow", 1.0, 0.45, 0.25],
+	["diamond", "Diamond Dust", "legendary", 0, "level:30", "c9ecff", "ffffff", "glitter", 1.0, 0.55, 0.35],
 ]
 
 # [id, name, rarity, price, unlock]
@@ -149,6 +158,23 @@ const MISSIONS := [
 	{"id": "time_total", "kind": "total", "event": "time_sum", "desc": "Play for %s seconds in total", "targets": [180, 480, 900, 1800], "reward": 40, "icon": "clock"},
 	{"id": "daily_total", "kind": "total", "event": "daily", "desc": "Complete %s daily challenges", "targets": [1, 2, 3, 5], "reward": 60, "icon": "calendar"},
 	{"id": "hits_dodge", "kind": "max", "event": "clean_score", "desc": "Score %s points without getting hit", "targets": [500, 1200, 2500, 4500], "reward": 45, "icon": "target"},
+	# v1.1 skill systems. Optional template keys: "min_games" (offered only after N games), "unlock_stat"
+	# (offered only once that lifetime stat is > 0, i.e. the player has seen the mechanic), "dynamic": "best"
+	# (targets are multipliers of the player's best score, rounded to a nice number).
+	{"id": "near_run", "kind": "run", "event": "near_miss", "desc": "Pull off %s near misses in one run", "targets": [4, 8, 14, 22], "reward": 35, "icon": "bolt", "min_games": 2},
+	{"id": "near_total", "kind": "total", "event": "near_miss", "desc": "Pull off %s near misses", "targets": [15, 40, 90, 200], "reward": 40, "icon": "bolt", "min_games": 2},
+	{"id": "dash_run", "kind": "run", "event": "dash", "desc": "Squish-dash %s times in one run", "targets": [2, 4, 7, 12], "reward": 30, "icon": "squeeze", "min_games": 2},
+	{"id": "smash_run", "kind": "run", "event": "smash", "desc": "Smash %s obstacles in one run", "targets": [1, 3, 6, 10], "reward": 40, "icon": "skull", "min_games": 3},
+	{"id": "smash_total", "kind": "total", "event": "smash", "desc": "Smash %s obstacles", "targets": [5, 15, 35, 70], "reward": 45, "icon": "skull", "min_games": 3},
+	{"id": "perfect_run", "kind": "run", "event": "perfect", "desc": "Nail %s perfect squeezes in one run", "targets": [1, 2, 4, 6], "reward": 40, "icon": "target", "min_games": 3},
+	{"id": "perfect_total", "kind": "total", "event": "perfect", "desc": "Nail %s perfect squeezes", "targets": [4, 10, 25, 50], "reward": 45, "icon": "target", "min_games": 3},
+	{"id": "fever_run", "kind": "run", "event": "fever", "desc": "Go into FEVER %s times in one run", "targets": [1, 2, 3, 4], "reward": 45, "icon": "flame", "min_games": 3},
+	{"id": "fever_total", "kind": "total", "event": "fever", "desc": "Go into FEVER %s times", "targets": [3, 8, 15, 30], "reward": 45, "icon": "flame", "min_games": 3},
+	{"id": "zone_run", "kind": "max", "event": "zone_reached", "desc": "Reach zone %s in one run", "targets": [2, 3, 4, 5], "reward": 50, "icon": "flag", "unlock_stat": "total_zones"},
+	{"id": "zone_total", "kind": "total", "event": "zone", "desc": "Travel into %s new zones", "targets": [2, 5, 10, 20], "reward": 45, "icon": "flag", "unlock_stat": "total_zones"},
+	{"id": "event_run", "kind": "run", "event": "event", "desc": "Survive %s run events in one run", "targets": [1, 2, 3, 4], "reward": 45, "icon": "sparkle", "unlock_stat": "total_events"},
+	{"id": "event_total", "kind": "total", "event": "event", "desc": "Survive %s run events", "targets": [3, 8, 15, 30], "reward": 45, "icon": "sparkle", "unlock_stat": "total_events"},
+	{"id": "best_challenge", "kind": "max", "event": "score", "dynamic": "best", "desc": "High-score challenge: score %s", "targets": [0.6, 0.8, 0.95, 1.1], "reward": 50, "icon": "trophy", "min_games": 3},
 ]
 
 # ------------------------------------------------------------------------------------------------ achievements
@@ -180,7 +206,39 @@ const ACHIEVEMENTS := [
 	{"id": "daily_1", "name": "Daily Dabbler", "desc": "Complete a daily challenge", "stat": "daily_completed", "target": 1, "reward": 50},
 	{"id": "daily_7", "name": "Daily Devotee", "desc": "Complete 7 daily challenges", "stat": "daily_completed", "target": 7, "reward": 250},
 	{"id": "collector", "name": "Collector", "desc": "Own 15 cosmetics", "stat": "items_owned", "target": 15, "reward": 150},
+	{"id": "near_100", "name": "Daredevil", "desc": "Pull off 100 near misses", "stat": "total_near_misses", "target": 100, "reward": 100},
+	{"id": "near_1000", "name": "Hair's Breadth", "desc": "Pull off 1,000 near misses", "stat": "total_near_misses", "target": 1000, "reward": 300},
+	{"id": "smash_50", "name": "Wrecking Ball", "desc": "Smash 50 obstacles", "stat": "total_smashes", "target": 50, "reward": 150},
+	{"id": "perfect_25", "name": "Pixel Perfect", "desc": "Nail 25 perfect squeezes", "stat": "total_perfects", "target": 25, "reward": 150},
+	{"id": "fever_10", "name": "Fever Pitch", "desc": "Go into FEVER 10 times", "stat": "total_fevers", "target": 10, "reward": 100},
+	{"id": "zone_3", "name": "Explorer", "desc": "Reach zone 3 in one run", "stat": "best_zone", "target": 3, "reward": 100},
+	{"id": "zone_6", "name": "World Tour", "desc": "Reach zone 6 in one run", "stat": "best_zone", "target": 6, "reward": 300},
+	{"id": "events_10", "name": "Thrill Seeker", "desc": "Survive 10 run events", "stat": "total_events", "target": 10, "reward": 120},
+	{"id": "level_10", "name": "Rising Star", "desc": "Reach player level 10", "stat": "player_level", "target": 10, "reward": 150},
+	{"id": "level_25", "name": "Goo Veteran", "desc": "Reach player level 25", "stat": "player_level", "target": 25, "reward": 400},
+	{"id": "capsule_10", "name": "Capsule Fan", "desc": "Open 10 Goo Capsules", "stat": "capsules_opened", "target": 10, "reward": 150},
 ]
+
+# ------------------------------------------------------------------------------------------------ player level
+## Titles earned at these levels (the highest reached is shown on the menu badge).
+const LEVEL_TITLES := [
+	[1, "Fresh Goo"], [3, "Wobbler"], [5, "Jelly Jumper"], [8, "Squeeze Scout"], [10, "Goo Guru"],
+	[15, "Blob Boss"], [20, "Slime Star"], [25, "Jelly Legend"], [30, "Goo Overlord"], [40, "Mythic Gloop"],
+	[50, "Eternal Ooze"],
+]
+## Badge colours by level tier (every 10 levels).
+const LEVEL_TIER_COLORS := [Color("ff6fa8"), Color("3fd8b4"), Color("5ab8ff"), Color("b26bff"), Color("ffb31a"), Color("ff5a6a")]
+## Extra capsule tokens at milestone levels (on top of the every-3-levels token).
+const LEVEL_TOKEN_BONUS := {5: 1, 15: 1, 25: 2, 35: 2, 50: 3}
+
+# ------------------------------------------------------------------------------------------------ goals / capsule
+## Short-term high-score goal ladder (next rung above the best score is the menu's "Next goal").
+const GOAL_LADDER := [1000, 2500, 5000, 7500, 10000, 15000, 20000, 25000, 30000, 40000, 50000, 60000, 75000, 100000]
+const CAPSULE_PRICE := 150
+## Rarity odds of the Goo Capsule (renormalised over the rarities that still have locked items). Shown in-game.
+const CAPSULE_ODDS := {"common": 55.0, "rare": 30.0, "epic": 12.0, "legendary": 3.0}
+## Pity: after this many capsules in a row without an epic/legendary, the next one is epic or better.
+const CAPSULE_PITY := 10
 
 const DAILY_LOGIN_COINS := [30, 40, 50, 60, 80, 100, 150]
 
@@ -303,6 +361,10 @@ func unlock_text(item: Dictionary) -> String:
 		return "Daily challenge streak of %s days" % u.substr(13)
 	if u.begins_with("best_score:"):
 		return "Score %s in one run" % format_int(int(u.substr(11)))
+	if u.begins_with("level:"):
+		return "Reach player level %s" % u.substr(6)
+	if u == "capsule":
+		return "Goo Capsule exclusive"
 	return "Free"
 
 
@@ -314,7 +376,67 @@ func short_unlock_text(item: Dictionary) -> String:
 		return "%s-day streak" % u.substr(13)
 	if u.begins_with("best_score:"):
 		return "Score %s" % compact_int(int(u.substr(11)))
+	if u.begins_with("level:"):
+		return "Level %s" % u.substr(6)
+	if u == "capsule":
+		return "Capsule"
 	return unlock_text(item)
+
+
+# ------------------------------------------------------------------------------------------------ level helpers
+
+## XP needed to go from `level` to level + 1. Level 2 after the first run, then ~every 2-3 runs early, slower later.
+static func xp_for_level(level: int) -> int:
+	if level <= 1:
+		return 50
+	var l := float(level - 2)
+	return int(round((150.0 + 80.0 * l + 5.0 * l * l) / 10.0) * 10)
+
+
+static func level_title(level: int) -> String:
+	var t: String = LEVEL_TITLES[0][1]
+	for e in LEVEL_TITLES:
+		if level >= int(e[0]):
+			t = e[1]
+	return t
+
+
+static func level_color(level: int) -> Color:
+	return LEVEL_TIER_COLORS[clampi((level - 1) / 10, 0, LEVEL_TIER_COLORS.size() - 1)]
+
+
+## Rewards for reaching `level`: {"coins": int, "tokens": int, "items": Array[{"kind","id"}], "title": String}
+func level_rewards(level: int) -> Dictionary:
+	var coins := mini(40 + level * 10, 300)
+	var tokens := 1 if level % 3 == 0 else 0
+	tokens += int(LEVEL_TOKEN_BONUS.get(level, 0))
+	var title := ""
+	for e in LEVEL_TITLES:
+		if int(e[0]) == level and level > 1:
+			title = e[1]
+	return {"coins": coins, "tokens": tokens, "items": items_with_unlock("level:%d" % level), "title": title}
+
+
+## Next rung of the goal ladder above `score` (100k+ continues in 25k steps).
+static func goal_above(score: int) -> int:
+	for g in GOAL_LADDER:
+		if int(g) > score:
+			return int(g)
+	var last: int = GOAL_LADDER[GOAL_LADDER.size() - 1]
+	return last + (int((score - last) / 25000) + 1) * 25000
+
+
+static func goal_reward(goal: int) -> int:
+	return int(round((40.0 + goal / 100.0) / 5.0) * 5)
+
+
+## Rounds a score target to a "nice" number (2 significant-ish digits).
+static func nice_round(v: float) -> int:
+	if v < 1000.0:
+		return maxi(int(round(v / 100.0)) * 100, 100)
+	if v < 10000.0:
+		return int(round(v / 250.0)) * 250
+	return int(round(v / 1000.0)) * 1000
 
 
 static func format_int(n: int) -> String:
