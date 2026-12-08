@@ -1,10 +1,16 @@
 extends SceneTree
-## Audio module test: every SFX / music asset loads, is non-silent and has a sane length; the AudioManager API
-## (play_sfx / play_music / stop_music / haptic / settings / pause filter) runs without errors, the voice pool
-## respects its limits and volume settings reach the buses.
+## Audio module test: every SFX / music asset (incl. variants and intensity layers) loads, is non-silent and has a
+## sane length; base/hi layers have identical length matching the track's bars & bpm and loop (also in .import);
+## the AudioManager API (play_sfx / play_music / stop_music / haptic / settings / pause filter / set_intensity /
+## set_fever / beat clock / combo_pitch / ducking / layer sync / anti-fatigue) behaves; total size budget holds.
 ## Usage: godot --headless --path . -s res://tests/test_audio.gd
 
-const JINGLES := ["game_over", "new_best", "unlock", "combo_big", "purchase", "reward", "milestone"]
+const JINGLES := ["game_over", "new_best", "unlock", "combo_big", "purchase", "reward", "milestone", "fever_start",
+	"zone_change", "level_up", "capsule", "chaser", "event_start"]
+const NEW_SFX := ["near_miss", "dash", "charge", "smash", "perfect", "fever_start", "fever_end", "zone_change",
+	"event_start", "chaser", "level_up", "capsule"]
+const FREQUENT := ["squish", "collect", "bounce", "hit", "near_miss", "wall"]
+const MAX_MB := 18.0
 
 var _fails := 0
 
@@ -30,6 +36,16 @@ func _initialize() -> void:
 	_check(audio.process_mode == Node.PROCESS_MODE_ALWAYS, "Audio runs while paused")
 
 	# ---------------------------------------------------------------- SFX assets
+	var missing_new := 0
+	for n in NEW_SFX:
+		if not audio.SFX_NAMES.has(n) or not audio.MIX.has(n):
+			missing_new += 1
+	_check(missing_new == 0, "all %d v1.1 sfx names registered with a mix entry" % NEW_SFX.size())
+	var few := 0
+	for n in FREQUENT:
+		if int(audio.VARIANTS.get(n, 1)) < 3:
+			few += 1
+	_check(few == 0, "frequent sounds have >= 3 variants (%s)" % ", ".join(FREQUENT))
 	var names: Array[String] = []
 	for n in audio.SFX_NAMES:
 		names.append(n)
@@ -54,24 +70,38 @@ func _initialize() -> void:
 			bad_sfx += 1
 	_check(bad_sfx == 0, "all %d sfx files load, non-silent, correct length" % names.size())
 
-	# ---------------------------------------------------------------- music assets
+	# ---------------------------------------------------------------- music assets (base + intensity layer)
 	var bad_music := 0
 	for t in audio.MUSIC_TRACKS:
-		var m: AudioStream = audio.get_music_stream(t)
-		if not (m is AudioStreamOggVorbis):
-			_check(false, "music %s loads as OGG" % t)
+		var info: Array = audio.TRACK_INFO.get(t, [])
+		if info.size() < 4:
+			_check(false, "music %s has TRACK_INFO" % t)
 			bad_music += 1
 			continue
-		var ogg := m as AudioStreamOggVorbis
-		var length := ogg.get_length()
-		var bytes := _ogg_bytes(ogg)
-		var kbps := float(bytes) * 8.0 / 1000.0 / maxf(length, 0.001)
-		if length < 24.0 or length > 40.0 or not ogg.loop or kbps < 40.0:
-			_check(false, "music %s: %.1fs loop=%s %.0f kbps" % [t, length, ogg.loop, kbps])
+		var expect := float(info[3]) * 4.0 * 60.0 / float(info[0])
+		var lens := []
+		for layer in ["", "_hi"]:
+			var m: AudioStream = audio.get_music_stream(t + layer)
+			if not (m is AudioStreamOggVorbis):
+				_check(false, "music %s%s loads as OGG" % [t, layer])
+				bad_music += 1
+				continue
+			var ogg := m as AudioStreamOggVorbis
+			var length := ogg.get_length()
+			lens.append(length)
+			var kbps := float(_ogg_bytes(ogg)) * 8.0 / 1000.0 / maxf(length, 0.001)
+			var imp := FileAccess.get_file_as_string("res://assets/audio/music/%s%s.ogg.import" % [t, layer])
+			if length < 24.0 or length > 40.0 or not ogg.loop or kbps < 40.0 or not imp.contains("loop=true") \
+					or absf(length - expect) > 0.03:
+				_check(false, "music %s%s: %.2fs (expect %.2f) loop=%s import_loop=%s %.0f kbps" % [t, layer, length, expect,
+					ogg.loop, imp.contains("loop=true"), kbps])
+				bad_music += 1
+			else:
+				print("  music %-10s %6.2fs  loop  %3.0f kbps  %3.0f bpm %s" % [t + layer, length, kbps, info[0], info[2]])
+		if lens.size() == 2 and absf(float(lens[0]) - float(lens[1])) > 0.002:
+			_check(false, "music %s base/hi lengths equal (%.4f vs %.4f)" % [t, lens[0], lens[1]])
 			bad_music += 1
-		else:
-			print("  music %-8s %5.1fs  loop  %3.0f kbps" % [t, length, kbps])
-	_check(bad_music == 0, "all %d music loops load, loop, 24-40 s, non-silent bitrate" % audio.MUSIC_TRACKS.size())
+	_check(bad_music == 0, "all %d tracks: base + _hi layer load, loop (stream + .import), same length = bars*4*60/bpm" % audio.MUSIC_TRACKS.size())
 
 	# ---------------------------------------------------------------- settings -> buses
 	var orig_music = save.get_setting("music_volume") if save else 0.8
@@ -118,6 +148,43 @@ func _initialize() -> void:
 	_check(combos >= 1 and combos <= 4, "combo notes overlap up to their instance cap (%d)" % combos)
 	audio.play_sfx("does_not_exist")
 	_check(true, "unknown sfx name is ignored")
+	var prev_path := ""
+	var repeats := 0
+	var seen := {}
+	for i in 40:
+		var st: AudioStream = audio._sfx_stream_for_play("collect")
+		var path := str(st.resource_path)
+		if path == prev_path:
+			repeats += 1
+		seen[path] = true
+		prev_path = path
+	_check(repeats == 0 and seen.size() == int(audio.VARIANTS["collect"]), "variants: no immediate repeats, all %d used" % seen.size())
+	audio.stop_all_sfx()
+	await _wait(0.4)
+	audio.play_sfx("charge")
+	await process_frame
+	audio.stop_sfx("charge")
+	var ch := 0
+	for p in audio._players:
+		if p.playing and p.stream != null and str(p.stream.resource_path).get_file() == "charge.wav":
+			ch += 1
+	_check(ch == 0, "stop_sfx stops the charge creak")
+	audio.stop_all_sfx()
+	await _wait(0.1)
+	audio._last_play.clear()
+	for n in audio.SFX_NAMES:
+		if n != "level_up":
+			audio.play_sfx(n)
+	var full_pool: int = audio.active_voices()
+	audio.play_sfx("level_up")
+	await process_frame
+	var lvl := false
+	for p in audio._players:
+		if p.playing and p.stream != null and str(p.stream.resource_path).get_file() == "level_up.wav":
+			lvl = true
+	_check(full_pool == audio.VOICES and lvl and audio.active_voices() <= audio.VOICES,
+		"full voice pool (%d): high-priority stinger steals a low-priority voice" % full_pool)
+	audio.stop_all_sfx()
 
 	# ---------------------------------------------------------------- music playback
 	audio.play_music("candy", 0.2)
@@ -126,10 +193,100 @@ func _initialize() -> void:
 	audio.play_music("lava", 0.2)
 	await _wait(0.35)
 	var playing := 0
-	for m in audio._music:
-		if m.playing:
+	var playing_hi := 0
+	for i in 2:
+		if audio._music[i].playing:
 			playing += 1
-	_check(audio.current_track() == "lava" and playing == 1, "crossfade leaves exactly one music player (%d)" % playing)
+		if audio._music_hi[i].playing:
+			playing_hi += 1
+	_check(audio.current_track() == "lava" and playing == 1 and playing_hi == 1,
+		"crossfade leaves exactly one base + one hi player (%d + %d)" % [playing, playing_hi])
+	var cur: int = audio._m_cur
+	var hp: AudioStreamPlayer = audio._music_hi[cur]
+	_check(hp.stream != null and str(hp.stream.resource_path).ends_with("lava_hi.ogg"), "hi player carries lava_hi.ogg")
+	await _wait(0.4)
+	_check(audio.layer_drift() < 0.03, "base and hi layers start in sync (drift %.4f s)" % audio.layer_drift())
+	var rs0: int = audio.resyncs
+	hp.seek(fposmod(audio._music[cur].get_playback_position() + 0.4, 30.0))
+	await _wait(0.8)
+	_check(audio.resyncs > rs0 and audio.layer_drift() < 0.03, "forced 0.4 s drift gets re-synced (drift %.4f s, %d resyncs)" % [audio.layer_drift(), audio.resyncs - rs0])
+
+	# ---------------------------------------------------------------- intensity layer crossfade
+	audio.set_intensity(0.0)
+	await _wait(2.6)
+	_check(hp.volume_db < -60.0, "intensity 0 -> hi layer silent (%.1f dB)" % hp.volume_db)
+	audio.set_intensity(0.5)
+	await _wait(1.6)
+	var mid_db := hp.volume_db
+	audio.set_intensity(1.0)
+	await _wait(1.6)
+	var base_db: float = audio._music[cur].volume_db
+	_check(mid_db < hp.volume_db - 2.0 and mid_db > -30.0, "intensity 0.5 -> hi layer partial (%.1f dB)" % mid_db)
+	_check(absf(hp.volume_db - (base_db + audio.HI_TRIM_DB)) < 0.5, "intensity 1 -> hi layer full (%.1f dB vs base %.1f dB)" % [hp.volume_db, base_db])
+
+	# ---------------------------------------------------------------- beat clock
+	_check(is_equal_approx(audio.bpm(), 136.0), "bpm() of lava = %.0f" % audio.bpm())
+	var ph: float = audio.beat_phase()
+	_check(ph >= 0.0 and ph < 1.0, "beat_phase in [0,1) (%.3f)" % ph)
+	var b0: float = audio.beat_position()
+	await _wait(0.5)
+	var b1: float = audio.beat_position()
+	var adv := b1 - b0
+	_check(absf(adv - 0.5 * 136.0 / 60.0) < 0.35, "beat_position advances with playback (%.2f beats in 0.5 s, expect 1.13)" % adv)
+	_check(absf(fposmod(audio.music_position() * 136.0 / 60.0, 1.0) - audio.beat_phase()) < 0.05 or audio.beat_phase() < 0.05 or audio.beat_phase() > 0.95,
+		"beat_phase consistent with music_position")
+
+	# ---------------------------------------------------------------- combo_pitch follows the track scale
+	var bad_pitch := 0
+	for t in audio.MUSIC_TRACKS:
+		audio._last_track = t
+		var info: Array = audio.TRACK_INFO[t]
+		var sc: Array = audio.SCALES[str(info[2])]
+		var prev := 0.0
+		var top: int = sc.size() + ceili(sc.size() * 0.5)
+		for step in 40:
+			var pch: float = audio.combo_pitch(step)
+			var midi := 72.0 + 12.0 * log(pch) / log(2.0)
+			var pc := posmod(int(round(midi)) - int(info[1]), 12)
+			if absf(midi - round(midi)) > 0.001 or not sc.has(pc) or pch < 0.49 or pch > 3.0:
+				bad_pitch += 1
+			if step > 0 and step < top and pch <= prev:
+				bad_pitch += 1
+			prev = pch
+	audio._last_track = "lava"
+	_check(bad_pitch == 0, "combo_pitch: in-key for all %d tracks, rising for 1.5 octaves, within 0.5..3.0" % audio.MUSIC_TRACKS.size())
+	audio._last_track = "candy"
+	_check(is_equal_approx(audio.combo_pitch(0), 1.0) and is_equal_approx(audio.combo_pitch(2), pow(2.0, 4.0 / 12.0)), "candy (C major): step 0 = C5, step 2 = E5")
+	audio._last_track = "lava"
+
+	# ---------------------------------------------------------------- ducking under big stingers
+	audio.stop_all_sfx()
+	var vol_before: float = audio._music[cur].volume_db
+	audio.play_sfx("zone_change")
+	await _wait(0.25)
+	_check(audio._duck_db < -2.5 and audio._music[cur].volume_db < vol_before - 2.0,
+		"zone_change ducks the music (%.1f dB, music %.1f -> %.1f dB)" % [audio._duck_db, vol_before, audio._music[cur].volume_db])
+	await _wait(3.2)
+	_check(audio._duck_db > -0.3, "duck releases afterwards (%.2f dB)" % audio._duck_db)
+	var ducked := 0
+	for n in ["fever_start", "level_up", "new_best", "death"]:
+		if audio.DUCK.has(n):
+			ducked += 1
+	_check(ducked == 4, "fever_start, level_up, new_best, death duck the music")
+
+	# ---------------------------------------------------------------- fever
+	audio.set_intensity(0.0)
+	audio.set_fever(true)
+	await _wait(0.12)
+	var lp0: AudioEffectLowPassFilter = audio._lowpass
+	var early := lp0.cutoff_hz
+	await _wait(1.1)
+	_check(early < 6000.0 and lp0.cutoff_hz > 15000.0, "fever sweeps the filter open (%.0f -> %.0f Hz)" % [early, lp0.cutoff_hz])
+	_check(audio._boost_db > 0.8 and audio._shelf.gain > 1.2 and audio._hi_gain > 0.6,
+		"fever: boost %.1f dB, shimmer %.2f, hi layer %.2f" % [audio._boost_db, audio._shelf.gain, audio._hi_gain])
+	audio.set_fever(false)
+	await _wait(1.5)
+	_check(audio._boost_db < 0.3 and audio._shelf.gain < 1.1, "fever off restores boost/shimmer")
 	audio.play_music("no_such_theme", 0.1)
 	_check(audio.current_track() == "menu", "unknown track falls back to menu")
 	audio.set_intensity(1.0)
@@ -169,7 +326,7 @@ func _initialize() -> void:
 	# ---------------------------------------------------------------- asset size
 	var total := _dir_size("res://assets/audio/sfx", ".wav") + _dir_size("res://assets/audio/music", ".ogg")
 	print("  total audio asset size: %.2f MB" % (float(total) / 1048576.0))
-	_check(total > 0 and total < 14 * 1048576, "total audio size < 14 MB")
+	_check(total > 0 and total < MAX_MB * 1048576, "total audio size < %.0f MB" % MAX_MB)
 
 	print("AUDIO TESTS: %s (%d failures)" % ["PASS" if _fails == 0 else "FAIL", _fails])
 	quit(0 if _fails == 0 else 1)
