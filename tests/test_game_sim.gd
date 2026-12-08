@@ -47,6 +47,7 @@ func _initialize() -> void:
 	var saw_double_tap_split := false
 	var pause_ok := false
 	var hits_seen := 0
+	var death_slow_seen := false
 	var squeeze_until := -1.0
 	var next_split := 9.0
 	var merge_at := -1.0
@@ -55,6 +56,8 @@ func _initialize() -> void:
 		await physics_frame
 		frames += 1
 		t += dt
+		if game.state == "dying" and Engine.time_scale < 0.9:
+			death_slow_seen = true
 		if game.state != "running":
 			continue
 		var p: Node2D = game.player
@@ -169,7 +172,7 @@ func _initialize() -> void:
 			await physics_frame
 	check(hits_seen > 0 or game.run.hits > 0, "hits handled (%d)" % game.run.hits)
 	check(game.state == "dying" or game.state == "results", "death sequence started")
-	var slow_seen := Engine.time_scale < 0.9
+	var slow_seen := death_slow_seen or Engine.time_scale < 0.9
 	var waited := 0
 	while game.state != "results" and waited < 300:
 		await physics_frame

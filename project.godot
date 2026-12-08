@@ -5,7 +5,7 @@ config_version=5
 
 config/name="Squish"
 config/description="A colourful, physics-based endless arcade game about an elastic living blob."
-config/version="1.0.0"
+config/version="1.1.0"
 run/main_scene="res://scenes/main.tscn"
 config/features=PackedStringArray("4.3", "GL Compatibility")
 config/quit_on_go_back=false
