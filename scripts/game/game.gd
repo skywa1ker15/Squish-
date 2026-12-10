@@ -22,6 +22,12 @@ const PauseMenu := preload("res://scripts/game/pause_menu.gd")
 const ResultsPanel := preload("res://scripts/game/results_panel.gd")
 const Tutorial := preload("res://scripts/game/tutorial.gd")
 const Art := preload("res://scripts/game/game_art.gd")
+# v1.2 powerups
+const Powerups := preload("res://scripts/game/powerups.gd")
+const PowerupField := preload("res://scripts/game/powerup_field.gd")
+const PowerupHud := preload("res://scripts/game/powerup_hud.gd")
+const AdventureData := preload("res://scripts/adventure/adventure_data.gd")           # v1.2 adventure
+const AdventureDirector := preload("res://scripts/adventure/adventure_director.gd")   # v1.2 adventure
 
 const MAX_DT := 1.0 / 30.0            ## simulation delta clamp (long frames slow the game instead of tunnelling)
 const SCROLL_RAMP := 1.4              ## seconds to reach full scroll speed after the first touch
@@ -67,6 +73,10 @@ var tutorial: Control
 var pause_menu: CanvasLayer
 var results: CanvasLayer
 var input: Node
+var powerups: Node = null             ## v1.2 powerups: active power-ups, effects, micro goals (powerups.gd)
+var pw_field: Node2D = null           ## v1.2 powerups: pickup bubbles (powerup_field.gd)
+var pw_hud: Control = null            ## v1.2 powerups: chips / pickup popups / goal card (powerup_hud.gd)
+var adventure: Node = null            ## v1.2 adventure: AdventureDirector when mode == "adventure"
 
 var cw := CollisionWorld.new()
 var run: RefCounted = RunState.new()
@@ -171,6 +181,13 @@ func setup(p_params: Dictionary) -> void:
 		run_seed = int(daily.get("seed", 1))
 		theme_id = str(daily.get("theme", "candy"))
 		modifier = str(daily.get("modifier", "none"))
+	elif mode == "adventure":   # v1.2 adventure: level seed + world theme
+		if not AdventureData.has_level(str(params.get("level_id", ""))):
+			params["level_id"] = "w1_1"
+		var alv: Dictionary = AdventureData.level(str(params.level_id))
+		run_seed = int(alv.seed)
+		theme_id = str(alv.theme)
+		modifier = "none"
 	else:
 		mode = "endless"
 		var rng := RandomNumberGenerator.new()
@@ -272,6 +289,12 @@ func _ready() -> void:
 	input.split_requested.connect(_on_split_requested)
 	input.pause_requested.connect(_on_pause_requested)
 	input.squeeze_changed.connect(_on_squeeze_changed)
+	_pw_setup()   # v1.2 powerups
+	if mode == "adventure":   # v1.2 adventure: course, objectives, checkpoint, finish, boss
+		adventure = AdventureDirector.new()
+		adventure.name = "Adventure"
+		add_child(adventure)
+		adventure.attach(self)
 
 	_cache_caps()
 	_apply_quality_setting()
@@ -431,13 +454,16 @@ func _simulate(dt: float, running: bool) -> void:
 	# difficulty & scroll
 	if running:
 		_ramp = minf(1.0, _ramp + dt / SCROLL_RAMP)
-		var lvl: float = run.level()
+		var lvl: float = _difficulty()
 		var target := minf(Tuning.SCROLL_BASE + Tuning.SCROLL_PER_LEVEL * lvl, Tuning.SCROLL_MAX)
 		if modifier == "speed":
 			target *= 1.3
+		if adventure != null:   # v1.2 adventure (boss arena slows the scroll)
+			target *= adventure.scroll_mult()
 		if event_state == "active" and event_id == "rush":
 			target *= RUSH_SCROLL
 		scroll_speed = target * smoothstep(0.0, 1.0, _ramp)
+		scroll_speed *= _pw_world_scale()   # v1.2 powerups: slowtime
 	elif state == "dying":
 		scroll_speed = move_toward(scroll_speed, 0.0, dt * 500.0)
 	elif state == "ready":
@@ -447,7 +473,7 @@ func _simulate(dt: float, running: bool) -> void:
 	world.hp_missing = int(run.hp) < int(run.max_hp)
 	var rect := _view_rect()
 	t = _perf_mark("input", t)
-	world.update_world(dt, scroll, scroll_speed, run.level(), rect, float(run.time) < Tuning.GRACE_SECONDS)
+	world.update_world(dt * _pw_world_scale(), scroll, scroll_speed, _difficulty(), rect, float(run.time) < Tuning.GRACE_SECONDS)   # v1.2 powerups: slowtime dt
 	t = _perf_mark("world", t)
 	cw.clear()
 	world.register_collisions(cw, rect)
@@ -461,6 +487,7 @@ func _simulate(dt: float, running: bool) -> void:
 		_update_dash(dt)
 		_update_fever(dt)
 		_update_clutch(dt)
+	_pw_update(dt, running)   # v1.2 powerups (before droplets: magnet pull)
 	t = _perf_mark("rules", t)
 	var blobs: Array = player.get_blobs() if (state == "running" or state == "ready") else []
 	droplets.update_field(dt, blobs, rect)
@@ -468,7 +495,10 @@ func _simulate(dt: float, running: bool) -> void:
 	t = _perf_mark("droplets", t)
 	if running:
 		_on_tick_events(ev, dt)
-		_update_zones()
+		if adventure == null:
+			_update_zones()
+		else:
+			adventure.tick(dt)   # v1.2 adventure (no zones; scripted events only)
 		_update_events(dt)
 	_present(dt)
 	_update_audio_reactive(dt)
@@ -565,6 +595,8 @@ func _check_rules(dt: float) -> void:
 			h = cw.hazard_query(_cbuf, Tuning.HAZARD_MARGIN)
 		if not h.is_empty():
 			var o: Object = h.get("obstacle")
+			if powerups != null and powerups.hazard_touch(o, h.point, b):   # v1.2 powerups: giant / ghost
+				continue
 			if run.fever_active():
 				_fever_touch(o, h.point, b)
 				continue
@@ -576,7 +608,7 @@ func _check_rules(dt: float) -> void:
 			break
 	if state != "running":
 		return
-	_check_near_miss(blobs, near_any)
+	_check_near_miss(blobs, near_any and not _pw_blocks_near_miss())   # v1.2 powerups
 	# crush
 	blobs = player.get_blobs()
 	for i in blobs.size():
@@ -939,6 +971,8 @@ func _update_clutch(dt: float) -> void:
 ## A blob got hurt (cause = death-cause text). respawn = crushed / fell out: move to a safe spot.
 func _hit(b: Blob, cause: String, pos: Vector2, normal: Vector2, respawn: bool) -> void:
 	var immune: bool = _in_safe or float(run.invuln) > 0.0 or (run.fever_active() and not respawn)
+	if not immune and powerups != null and powerups.absorb_hit(b, pos, normal, respawn):   # v1.2 powerups: shield
+		immune = true
 	if not immune and run.take_hit():
 		for k in _sq_bands:
 			_sq_bands[k].hit = true
@@ -957,6 +991,8 @@ func _hit(b: Blob, cause: String, pos: Vector2, normal: Vector2, respawn: bool) 
 		player.flash_expression("hurt", 0.7, b)
 		if int(run.hp) <= 0:
 			run.death_cause = cause
+			if adventure != null and adventure.try_checkpoint_respawn():   # v1.2 adventure
+				return
 			_die()
 			return
 		if not respawn:
@@ -1498,7 +1534,7 @@ func _on_impact(strength: float, pos: Vector2, normal: Vector2, blob: Blob) -> v
 	if o != null and is_instance_valid(o) and o.has_method("bump"):
 		o.call("bump", pos, clampf(strength / 1400.0, 0.1, 1.0))
 	# fever / dash: breakables shatter on contact
-	if o != null and (run.fever_active() or _dashing()) and _is_breakable(o) and state == "running":
+	if o != null and (run.fever_active() or _dashing() or _pw_smashes()) and _is_breakable(o) and state == "running":   # v1.2 powerups: giant
 		_smash(o, pos, blob)
 
 
@@ -1584,6 +1620,7 @@ func _die() -> void:
 	if _cap.ov_fever:
 		overlay.call("set_fever", 0.0)
 	_stop_charge_sfx()
+	_pw_end()   # v1.2 powerups
 	Audio.play_sfx("death")
 	Audio.haptic("fail")
 	camera.add_trauma(0.95)
@@ -1592,6 +1629,8 @@ func _die() -> void:
 	slowmo(0.25, 0.75)
 	var d: Dictionary = run.to_run_dict()
 	d.daily_objective_met = mode == "daily" and _objective_met()
+	if adventure != null:   # v1.2 adventure: level result, stars, rewards (before end_run)
+		adventure.decorate_run(d, false)
 	var best_before := Save.best_score
 	var lvl_before: Dictionary = {}
 	if Progress.has_method("get_level_info"):
@@ -1613,7 +1652,8 @@ func _show_results() -> void:
 	hud.set_shown(false)
 	var d: Dictionary = end_result.get("_run", run.to_run_dict())
 	results.show_results(d, end_result, daily)
-	Audio.play_sfx("game_over")
+	if adventure == null:   # v1.2 adventure: the results panel plays level_complete / level_fail
+		Audio.play_sfx("game_over")
 	Audio.set_paused_filter(true)
 
 
@@ -1668,7 +1708,15 @@ func restart() -> void:
 
 func go_home() -> void:
 	_leave()
+	if mode == "adventure":   # v1.2 adventure
+		Router.goto("world_map", {"focus": str(params.get("level_id", ""))})
+		return
 	Router.goto("menu")
+
+
+## v1.2 adventure: difficulty driving scroll speed + generation (adventure: scripted per level).
+func _difficulty() -> float:
+	return adventure.difficulty() if adventure != null else float(run.level())
 
 
 func _leave() -> void:
@@ -1715,3 +1763,80 @@ func perf_breakdown() -> Dictionary:
 		out[k] = snappedf(float(_perf_sec[k]) / float(n) / 1000.0, 0.001)
 		_perf_sec[k] = 0
 	return out
+
+
+# ====================================================================== v1.2 powerups
+
+func _pw_setup() -> void:
+	powerups = Powerups.new()
+	powerups.name = "Powerups"
+	add_child(powerups)
+	powerups.bind(self)
+	pw_field = PowerupField.new()
+	pw_field.name = "PowerupField"
+	add_child(pw_field)
+	move_child(pw_field, world.get_index() + 1)       # drawn right above the world, below the blob
+	pw_field.setup(run_seed)
+	pw_field.collected.connect(powerups.on_pickup)
+	pw_hud = PowerupHud.new()
+	pw_hud.name = "PowerupHud"
+	hud.add_child(pw_hud)
+	pw_hud.setup(powerups, hud)
+	_cap["fx_magnet"] = fx.has_method("magnet_field")
+	_cap["fx_shield"] = fx.has_method("shield_bubble")
+
+
+func _pw_world_scale() -> float:
+	return float(powerups.world_scale) if powerups != null else 1.0
+
+
+func _pw_blocks_near_miss() -> bool:
+	return powerups != null and bool(powerups.blocks_near_miss())
+
+
+func _pw_smashes() -> bool:
+	return powerups != null and bool(powerups.smashes_breakables())
+
+
+## Situation for the weighted pickup choice (called only when a bubble spawns).
+func _pw_ctx() -> Dictionary:
+	return {"hp": int(run.hp), "max_hp": int(run.max_hp), "level": float(run.level()), "combo": int(run.combo),
+		"droplets": droplets.active_count(), "event": event_id if event_state == "active" else "",
+		"active": powerups.active_ids(), "fever": run.fever_active(),
+		"scroll01": clampf(scroll_speed / Tuning.SCROLL_MAX, 0.0, 1.0)}
+
+
+func _pw_update(dt: float, running: bool) -> void:
+	if pw_field == null:
+		return
+	var blobs: Array = player.get_blobs() if running else []
+	var spawning: bool = running and float(run.time) >= Tuning.POWERUP_FIRST
+	pw_field.update_field(dt, scroll, float(run.time), blobs, _view_rect(), world, spawning, _pw_ctx)
+	if running:
+		powerups.update(dt)
+	# fallback auras when the FX layer has no power-up visuals
+	var au: Array = pw_field.auras
+	au.clear()
+	if running and powerups.is_active("magnet") and not _cap.get("fx_magnet", false):
+		var fa := 0.4 if (powerups.is_ending("magnet") and fmod(powerups.time_left("magnet"), 0.24) < 0.1) else 1.0
+		for bl in blobs:
+			au.append(["magnet", (bl as Blob).center, powerups.magnet_radius(), fa])
+	if running and powerups.is_active("shield") and not _cap.get("fx_shield", false):
+		var sa := 0.35 if (powerups.is_ending("shield") and fmod(powerups.time_left("shield"), 0.24) < 0.1) else 1.0
+		for bl in blobs:
+			au.append(["shield", (bl as Blob).center, (bl as Blob).radius * 1.45, sa])
+
+
+func _pw_end() -> void:
+	if powerups != null:
+		powerups.end_all()
+	if pw_field != null:
+		pw_field.auras.clear()
+	if pw_hud != null:
+		pw_hud.call("clear")
+
+
+## Test / profiler / screenshot hook: grant a power-up as if its bubble was collected.
+func grant_powerup(id: String) -> void:
+	if powerups != null:
+		powerups.on_pickup(id, player.center(), player.a)

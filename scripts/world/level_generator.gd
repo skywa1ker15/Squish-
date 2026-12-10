@@ -31,6 +31,11 @@ const KIND_SCRIPTS := {
 	"rain": preload("res://scripts/world/obstacles/rain.gd"),
 	"chaser": preload("res://scripts/world/obstacles/chaser.gd"),
 }
+## v1.2 adventure: scripted-course-only kinds (never picked by patterns; kept apart from KIND_SCRIPTS).
+const COURSE_SCRIPTS := {
+	"finish_line": preload("res://scripts/world/obstacles/finish_line.gd"),
+	"boss": preload("res://scripts/world/obstacles/boss.gd"),
+}
 ## Pool size created at setup per kind (no instancing hitch when a kind first appears).
 const PREWARM := {"block": 6, "wall_gap": 3, "spike_row": 4, "blade": 3, "spinner": 2, "laser": 3, "chomper": 3,
 	"jelly_wall": 3, "rain": 2, "fan": 2, "goo_puddle": 2, "ring_gate": 2, "safe_bubble": 2, "bouncer": 2, "mover": 2,
@@ -90,6 +95,27 @@ var _bottom_local := 0.0
 var _by_id: Dictionary = {}
 var _pending: Array = []         ## [node, params, difficulty, style] spawned but not yet set up (time-sliced)
 var _defer := false
+
+# --- v1.2 adventure: scripted course (set_course). Empty `course` = endless mode (untouched). ---------------
+const ARENA_CLEAR := 720.0       ## no obstacle band within this distance below the boss arena marker
+const CP_BAND_H := 360.0
+var course: Dictionary = {}
+var finish_local := INF          ## local y of the finish line (moves to the real line once it is placed)
+var checkpoint_local := INF      ## local y of the checkpoint line
+var arena_local := INF           ## local y of the boss arena marker
+var finish_node: Node2D = null
+var checkpoint_node: Node2D = null
+var boss: Node2D = null
+var boss_spawned := false
+var _c_intro: Array = []
+var _c_outro: Array = []
+var _c_pool: Dictionary = {}
+var _c_stage := ""               ## "" | "outro" | "arena" | "done"
+var _c_peeked: Dictionary = {}
+var _c_peek_q := false           ## the peeked pattern comes from the intro / outro queue
+var _cp_spawned := false
+var _cp_snap: Dictionary = {}
+var _refill := false
 
 
 func _init() -> void:
@@ -313,6 +339,9 @@ func update_world(dt: float, scroll: float, scroll_speed: float, difficulty: flo
 		_next_y = top_local + view.size.y * 0.5
 		_spawn_band(true)
 		max_bands = 12
+	elif _refill:                     # v1.2 adventure: refill after a checkpoint rewind
+		_refill = false
+		max_bands = 12
 	_defer = max_bands == 1
 	var guard := 0
 	while _next_y > top_local - view.size.y * AHEAD_SCREENS and guard < max_bands:
@@ -321,6 +350,8 @@ func update_world(dt: float, scroll: float, scroll_speed: float, difficulty: flo
 	_defer = false
 	_build_pending(top_local, false)
 	_update_event(dt)
+	if not course.is_empty():         # v1.2 adventure
+		_update_course(top_local, view.size.y)
 	if chaser != null:
 		if not is_instance_valid(chaser):
 			chaser = null
@@ -401,6 +432,7 @@ func reset() -> void:
 	_last_hard = false
 	_started = false
 	_next_y = 0.0
+	_course_reset()
 	_time = 0.0
 	_since_heart = 0.0
 	_since_multi = 0.0
@@ -549,7 +581,7 @@ func _take(kind: String) -> Node2D:
 	var arr: Array = _pool.get(kind, [])
 	if arr.size() > 0:
 		return arr.pop_back()
-	var scr: GDScript = KIND_SCRIPTS.get(kind, KIND_SCRIPTS["block"])
+	var scr: GDScript = KIND_SCRIPTS.get(kind, COURSE_SCRIPTS.get(kind, KIND_SCRIPTS["block"]))   # v1.2 adventure
 	return scr.new()
 
 
@@ -589,6 +621,9 @@ func _speed_estimate() -> float:
 func _spawn_band(in_grace: bool) -> void:
 	lvl = int(floor(_difficulty))
 	lf = clampf(_difficulty / float(Tuning.MAX_LEVEL), 0.0, 1.0)
+	if not course.is_empty():         # v1.2 adventure
+		_spawn_course_band(in_grace)
+		return
 	var p: Dictionary = {}
 	if current_event == "gauntlet" and not _gauntlet.is_empty():
 		var nxt: Dictionary = _by_id.get(_gauntlet[0], {})
@@ -598,6 +633,17 @@ func _spawn_band(in_grace: bool) -> void:
 			_gauntlet.pop_front()
 	if p.is_empty():
 		p = _choose(in_grace)
+	_build_band(p, in_grace)
+
+
+func _band_gap(p: Dictionary) -> float:
+	var gap := maxf(130.0, _speed_estimate() * Tuning.MIN_REACTION_TIME + 30.0)
+	if p.hard:
+		gap += 60.0
+	return gap + float(p.get("gap_extra", 0.0))
+
+
+func _build_band(p: Dictionary, in_grace: bool) -> void:
 	mirror = rng.randf() < 0.5
 	_cur_id = p.id
 	_cur_hint = p.hint
@@ -616,10 +662,7 @@ func _spawn_band(in_grace: bool) -> void:
 	_band_count += 1
 	if p.id == "reward_chest":
 		_chest_bottom = bottom
-	var gap := maxf(130.0, _speed_estimate() * Tuning.MIN_REACTION_TIME + 30.0)
-	if p.hard:
-		gap += 60.0
-	gap += float(p.get("gap_extra", 0.0))
+	var gap := _band_gap(p)
 	_next_y = bottom - h - gap
 	# event extras in the free gap above the band
 	var gy := bottom - h - gap * 0.5
@@ -738,3 +781,317 @@ func _flush_drops(in_grace: bool) -> void:
 	for i in n:
 		droplets.spawn(kinds[i], _band_drops[i][0])
 	_band_drops.clear()
+
+
+# ===============================================================================================================
+# v1.2 adventure: scripted courses (owner: adventure agent). world.set_course(spec) switches this generator from
+# endless picking to a level script: intro patterns in order, then the weighted pool (no repeats among the last 3,
+# never two hard bands in a row), outro patterns right before the finish line, a checkpoint line halfway (levels
+# >= 5), or -- on boss levels -- an approach stretch, the arena marker and the boss (screen-anchored).
+# spec: {id, intro: [ids], outro: [ids], pool: {id: weight}, finish: px of scroll, checkpoint: bool,
+#        [boss: "w1".."w6", boss_hp, arena_at: px of scroll]}
+# ===============================================================================================================
+
+func set_course(spec: Dictionary) -> void:
+	course = spec.duplicate(true)
+	for k in ["finish_line", "boss"]:
+		if not _pool.has(k):
+			_pool[k] = []
+		var want := 2 if k == "finish_line" else 1
+		while (_pool[k] as Array).size() < want:
+			var o: Node2D = (COURSE_SCRIPTS[k] as GDScript).new()
+			o.kind = k
+			(_pool[k] as Array).append(o)
+	_course_reset()
+
+
+func is_course() -> bool:
+	return not course.is_empty()
+
+
+func get_boss() -> Node2D:
+	return boss if boss != null and is_instance_valid(boss) else null
+
+
+func _course_reset() -> void:
+	finish_local = INF
+	checkpoint_local = INF
+	arena_local = INF
+	finish_node = null
+	checkpoint_node = null
+	boss = null
+	boss_spawned = false
+	_c_stage = ""
+	_c_peeked = {}
+	_cp_spawned = false
+	_cp_snap = {}
+	_refill = false
+	if course.is_empty():
+		return
+	_c_intro = (course.get("intro", []) as Array).duplicate()
+	_c_outro = (course.get("outro", []) as Array).duplicate()
+	_c_pool = (course.get("pool", {}) as Dictionary).duplicate()
+	var fin := float(course.get("finish", 0.0))
+	if course.has("boss"):
+		arena_local = -float(course.get("arena_at", 2600.0))
+	elif fin > 0.0:
+		finish_local = -fin
+		if bool(course.get("checkpoint", false)):
+			checkpoint_local = -fin * 0.5
+
+
+## Next pattern of the script (cached until committed so peeking is deterministic).
+func _course_peek() -> Dictionary:
+	if not _c_peeked.is_empty():
+		return _c_peeked
+	var q: Array = _c_intro if not _c_intro.is_empty() else (_c_outro if _c_stage == "outro" else [])
+	while not q.is_empty():
+		if _by_id.has(q[0]):
+			_c_peeked = _by_id[q[0]]
+			_c_peek_q = true
+			return _c_peeked
+		q.pop_front()
+	_c_peeked = _course_pick_pool()
+	_c_peek_q = false
+	return _c_peeked
+
+
+func _course_pick_pool() -> Dictionary:
+	var cands: Array = []
+	var weights: Array[float] = []
+	var total := 0.0
+	for relax in 3:
+		cands.clear()
+		weights.clear()
+		total = 0.0
+		for id in _c_pool:
+			if not _by_id.has(id):
+				continue
+			var p: Dictionary = _by_id[id]
+			if relax < 2 and _recent.has(id):
+				continue
+			if relax < 1 and _last_hard and p.hard:
+				continue
+			var w := float(_c_pool[id])
+			if p.get("breather", false):
+				w *= 2.5 if _last_hard else 0.6
+			if w <= 0.0:
+				continue
+			cands.append(p)
+			weights.append(w)
+			total += w
+		if not cands.is_empty():
+			break
+	if cands.is_empty():
+		return _by_id.get("drops_snake", _lib[0])
+	var r := rng.randf() * total
+	for i in cands.size():
+		r -= weights[i]
+		if r <= 0.0:
+			return cands[i]
+	return cands[cands.size() - 1]
+
+
+func _course_commit(p: Dictionary) -> void:
+	if _c_peek_q:
+		_c_peek_q = false
+		if not _c_intro.is_empty():
+			_c_intro.pop_front()
+		elif not _c_outro.is_empty():
+			_c_outro.pop_front()
+	_c_peeked = {}
+
+
+func _outro_len() -> float:
+	var s := 0.0
+	for id in _c_outro:
+		if _by_id.has(id):
+			var p: Dictionary = _by_id[id]
+			s += float(p.height) + _band_gap(p)
+	return s
+
+
+func _spawn_course_band(in_grace: bool) -> void:
+	match _c_stage:
+		"done":
+			_next_y = -1.0e12
+			return
+		"arena":
+			_arena_filler()
+			return
+	if checkpoint_local < INF and not _cp_spawned and _next_y - CP_BAND_H * 1.2 < checkpoint_local:
+		_spawn_checkpoint_band()
+		return
+	var p := _course_peek()
+	var need := float(p.height) + _band_gap(p)
+	if arena_local < INF:
+		if _next_y - need - ARENA_CLEAR < arena_local:
+			_spawn_arena()
+			return
+	elif finish_local < INF:
+		var room := _next_y - finish_local
+		if _c_stage == "" and _c_intro.is_empty() and not _c_outro.is_empty() and room <= _outro_len() + 420.0:
+			_c_stage = "outro"
+			_c_peeked = {}
+			p = _course_peek()
+			need = float(p.height) + _band_gap(p)
+		if room - float(p.height) < 160.0 and (_c_outro.is_empty() or room < 160.0):
+			_spawn_finish()
+			return
+	_course_commit(p)
+	var mn := int(p.min_level)
+	lvl = clampi(lvl, mn, maxi(mn, int(p.max_level)))
+	lf = maxf(lf, clampf(float(lvl) / float(Tuning.MAX_LEVEL), 0.0, 1.0))
+	_build_band(p, in_grace and _band_count == 0)
+
+
+## A column of droplets filling an empty stretch [y0 (bottom) .. y1 (top)] (local).
+func _fill_drops(y0: float, y1: float) -> void:
+	if y0 - y1 < 160.0:
+		return
+	var pts := PackedVector2Array()
+	var n := int((y0 - y1) / 120.0) + 2
+	var ph := rng.randf() * TAU
+	for i in n:
+		var f := float(i) / float(n - 1)
+		pts.append(Vector2(360.0 + sin(f * PI * 2.2 + ph) * 170.0, lerpf(y0, y1, f)))
+	_band_drops.clear()
+	drop_path(pts, 62.0)
+	_flush_drops(false)
+
+
+func _spawn_checkpoint_band() -> void:
+	_cp_spawned = true
+	var bottom := _next_y
+	var line_y := bottom - CP_BAND_H * 0.5
+	checkpoint_local = line_y
+	_cur_id = "checkpoint"
+	_cur_hint = ""
+	var prev := _defer
+	_defer = false
+	checkpoint_node = add("finish_line", line_y, {"mode": "checkpoint", "side": "left" if rng.randf() < 0.5 else "right"})
+	_defer = prev
+	_band_drops.clear()
+	drop_arc(Vector2(360.0, line_y - 40.0), 150.0, PI * 1.1, PI * 1.9, 7)
+	_flush_drops(false)
+	_last_hard = false
+	_next_y = bottom - CP_BAND_H - maxf(260.0, _speed_estimate() * 1.3)
+	# everything needed to replay the rest of the course from here after a checkpoint respawn
+	_cp_snap = {
+		"next_y": _next_y, "rng": rng.state, "intro": _c_intro.duplicate(), "outro": _c_outro.duplicate(),
+		"stage": _c_stage, "band_count": _band_count, "since_heart": _since_heart, "since_multi": _since_multi,
+		"seen": _seen.duplicate(), "recent": _recent.duplicate(), "line_y": line_y, "side": checkpoint_node.side,
+	}
+
+
+func _spawn_finish() -> void:
+	var y := minf(finish_local, _next_y - 80.0)
+	_fill_drops(_next_y - 40.0, y + 140.0)
+	finish_local = y
+	_cur_id = "finish"
+	_cur_hint = ""
+	var prev := _defer
+	_defer = false
+	finish_node = add("finish_line", y, {"mode": "finish"})
+	_defer = prev
+	# celebration arc beyond the line
+	_band_drops.clear()
+	drop_arc(Vector2(360.0, y - 260.0), 170.0, PI * 1.05, PI * 1.95, 9)
+	_flush_drops(false)
+	_c_stage = "done"
+	_next_y = -1.0e12
+
+
+func _spawn_arena() -> void:
+	var y := minf(arena_local, _next_y - 120.0)
+	_fill_drops(_next_y - 40.0, y + 160.0)
+	arena_local = y
+	_cur_id = "arena"
+	_cur_hint = ""
+	var prev := _defer
+	_defer = false
+	finish_node = add("finish_line", y, {"mode": "arena"})
+	_defer = prev
+	_c_stage = "arena"
+	_next_y = y - 320.0
+
+
+## Boss fight filler: droplet snakes only (the boss provides every hazard).
+func _arena_filler() -> void:
+	var h := 640.0
+	_fill_drops(_next_y, _next_y - h)
+	_band_count += 1
+	_next_y -= h + 300.0
+
+
+func _update_course(top_local: float, view_h: float) -> void:
+	if _c_stage == "arena" and not boss_spawned and arena_local > top_local + 60.0:
+		boss_spawned = true
+		_cur_id = "boss"
+		_cur_hint = ""
+		var prev := _defer
+		_defer = false
+		boss = add("boss", top_local, {"world": str(course.get("boss", "w1")), "hp": int(course.get("boss_hp", 12))})
+		_defer = prev
+		_layer.move_child(boss, -1)
+		if finish_node != null and is_instance_valid(finish_node) and "fade_after" in finish_node:
+			finish_node.fade_after = 3.0   # arena marker fades once the boss has made its entrance
+	if boss != null:
+		if not is_instance_valid(boss):
+			boss = null
+		else:
+			boss.anchor(top_local, view_h)
+			if boss.is_done():
+				var bi := _active.find(boss)
+				if bi >= 0:
+					_recycle(bi)
+				boss = null
+
+
+## Checkpoint respawn: clear everything and replay the course from the checkpoint line (same seed state, so
+## the same patterns come back). Returns the local y of the checkpoint line, or INF when there is none.
+func rewind_to_checkpoint() -> float:
+	if _cp_snap.is_empty():
+		return INF
+	for i in range(_active.size() - 1, -1, -1):
+		_recycle(i)
+	for e in _pending:
+		var po: Node2D = e[0]
+		if not _pool.has(po.kind):
+			_pool[po.kind] = []
+		(_pool[po.kind] as Array).append(po)
+	_pending.clear()
+	_bands.clear()
+	_recent.clear()
+	_last_hard = false
+	current_event = ""
+	chaser = null
+	_gauntlet.clear()
+	_gold_left = 0
+	_chest_bottom = INF
+	if droplets != null:
+		droplets.clear()
+	var sn := _cp_snap
+	_next_y = float(sn.next_y)
+	rng.state = int(sn.rng)
+	_c_intro = (sn.intro as Array).duplicate()
+	_c_outro = (sn.outro as Array).duplicate()
+	_c_stage = str(sn.stage)
+	_c_peeked = {}
+	_band_count = int(sn.band_count)
+	_since_heart = float(sn.since_heart)
+	_since_multi = float(sn.since_multi)
+	_seen = (sn.seen as Dictionary).duplicate()
+	_recent.assign(sn.recent as Array)
+	finish_node = null
+	if float(course.get("finish", 0.0)) > 0.0:
+		finish_local = -float(course.finish)
+	var line_y := float(sn.line_y)
+	checkpoint_local = line_y
+	_cur_id = "checkpoint"
+	var prev := _defer
+	_defer = false
+	checkpoint_node = add("finish_line", line_y, {"mode": "checkpoint", "active": true, "side": str(sn.side)})
+	_defer = prev
+	_refill = true
+	return line_y

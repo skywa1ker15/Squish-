@@ -239,6 +239,34 @@ func clear() -> void:
 	queue_redraw()
 
 
+## v1.2 powerups (agent B): MAGNET power-up pull. Idle droplets within `radius` of `screen_pos` fly toward it
+## (faster when closer); collection still happens in update_field(). Call once per frame per blob, before
+## update_field(). Returns how many droplets are being pulled.
+func magnet_pull(screen_pos: Vector2, radius: float, dt: float) -> int:
+	if radius <= 0.0 or dt <= 0.0:
+		return 0
+	var xf := get_global_transform()
+	var inv := xf.affine_inverse()
+	var lp := inv * screen_pos
+	var r2 := radius * radius
+	var cnt := 0
+	for i in _n:
+		if _state[i] != 0:
+			continue
+		var d := lp - _pos[i]
+		var l2 := d.length_squared()
+		if l2 > r2 or l2 < 1.0:
+			continue
+		var l := sqrt(l2)
+		var f := 1.0 - l / radius
+		var sp := lerpf(380.0, 1350.0, f * f)
+		_pos[i] += d / l * minf(sp * dt, l)
+		_vel[i] = _vel[i].lerp(d / l * sp * 0.4, 1.0 - exp(-dt * 8.0))
+		_ex[i] = 1.0
+		cnt += 1
+	return cnt
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Drawing: every droplet is a few textured quads from ONE procedurally generated atlas texture, so the whole
 # field renders as a single batch (one draw call), plus one more for the "x2" labels when multis are on screen.

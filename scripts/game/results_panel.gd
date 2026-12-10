@@ -9,6 +9,8 @@ const Pen := preload("res://scripts/game/hud_pen.gd")
 
 signal play_again_pressed
 signal home_pressed
+signal next_pressed     ## v1.2 adventure: play the next level
+signal map_pressed      ## v1.2 adventure: back to the world map
 
 const CARD_W := 640.0
 const T_SCORE := 0.55
@@ -67,6 +69,16 @@ var _coins_spawned := false
 var _wallet := 0.0
 var _wallet_target := 0
 var _wallet_pop := 0.0
+# --- v1.2 adventure layout (run.mode == "adventure", run.adventure from AdventureDirector.decorate_run)
+const T_ADV_OBJ := 0.75               ## first objective row; each star flies in right after its row ticks
+const ADV_STEP := 0.55
+var _adv: Dictionary = {}
+var _adv_fired := 0
+var _adv_sfx := false
+var next_btn: Control
+var retry_btn: Control
+var map_btn: Control
+var _coin_from := Vector2(378, 612)
 
 
 func _init() -> void:
@@ -95,6 +107,15 @@ func _init() -> void:
 	card.add_child(home_btn)
 	play_btn.pressed.connect(func() -> void: play_again_pressed.emit())
 	home_btn.pressed.connect(func() -> void: home_pressed.emit())
+	next_btn = JellyButton.make("NEXT LEVEL", "play", Art.C_MINT, Vector2(560, 124), 46)
+	retry_btn = JellyButton.make("RETRY", "restart", Color("fff3f8"), Vector2(272, 100), 36)
+	map_btn = JellyButton.make("MAP", "home", Color("fff3f8"), Vector2(272, 100), 36)
+	for b in [next_btn, retry_btn, map_btn]:
+		card.add_child(b)
+		(b as Control).visible = false
+	next_btn.pressed.connect(func() -> void: next_pressed.emit())
+	retry_btn.pressed.connect(func() -> void: play_again_pressed.emit())
+	map_btn.pressed.connect(func() -> void: map_pressed.emit())
 	_rng.seed = 1234
 
 
@@ -112,6 +133,10 @@ func show_results(p_run: Dictionary, p_result: Dictionary, p_daily: Dictionary) 
 	_rows_fired = 0
 	_confetti.clear()
 	_new_best = bool(result.get("new_best", false))
+	_adv = run.get("adventure", {}) if str(run.get("mode", "")) == "adventure" and run.get("adventure") is Dictionary else {}
+	_adv_fired = 0
+	_adv_sfx = false
+	_coin_from = Vector2(378, 612)
 	_stats = [
 		["clock", "TIME", float(run.get("time", 0.0)), "time", Art.C_SKY],
 		["drop", "DROPLETS", float(run.get("droplets", 0)), "int", Art.C_MINT],
@@ -145,12 +170,18 @@ func show_results(p_run: Dictionary, p_result: Dictionary, p_daily: Dictionary) 
 		var extra := _rows.size() - 4
 		_rows = _rows.slice(0, 4)
 		_rows.append(["star", "+%d more rewards" % extra, "", Art.C_PINK])
+	if not _adv.is_empty():
+		_adv_setup()
 	_build_xp()
 	_build_goal()
+	if not _adv.is_empty():
+		_goal_main = ""
+		_goal_sub = ""
 	_coins.clear()
 	_coins_spawned = false
 	_wallet_target = Save.coins
-	_wallet = float(maxi(0, Save.coins - int(run.get("coins", 0)) - int(result.get("daily_reward", 0)) - _row_coins()))
+	_wallet = float(maxi(0, Save.coins - int(run.get("coins", 0)) - int(result.get("daily_reward", 0)) - _row_coins()
+		- int((_adv.get("granted", {}) as Dictionary).get("coins", 0) if _adv.get("granted") is Dictionary else 0)))
 	_wallet_pop = 0.0
 	_layout()
 
@@ -238,6 +269,13 @@ func _layout() -> void:
 	_y_rows = _y_goal + (GOAL_H if _goal_main != "" else 0.0)
 	_t_goal = T_XP + (XP_LEN + 0.35 * _xp_level_ups if not _xp_segs.is_empty() else 0.0)
 	_t_rows = _t_goal + (0.35 if _goal_main != "" else 0.0)
+	if not _adv.is_empty():
+		_adv_layout(rows_h)
+		return
+	for b in [next_btn, retry_btn, map_btn]:
+		(b as Control).visible = false
+	play_btn.visible = true
+	home_btn.visible = true
 	_card_h = _y_rows + rows_h + 270.0
 	card.size = Vector2(CARD_W, _card_h)
 	var by := _y_rows + rows_h + 16.0
@@ -268,6 +306,8 @@ func _process(delta: float) -> void:
 		_last_tick = _t
 		var f := (_t - T_SCORE) / T_SCORE_LEN
 		Audio.play_sfx("collect", 0.9 + f * 0.8, -15.0, 0.0)
+	if not _adv.is_empty():
+		_adv_tick()
 	if not _best_fired and _t >= T_BEST:
 		_best_fired = true
 		if _new_best:
@@ -298,7 +338,7 @@ func _process(delta: float) -> void:
 	_tick_coins(delta)
 	# buttons pop in
 	var bk := clampf((_t - 0.9) / 0.35, 0.0, 1.0)
-	for b in [play_btn, home_btn]:
+	for b in [play_btn, home_btn, next_btn, retry_btn, map_btn]:
 		(b as Control).modulate.a = bk
 	_tick_confetti(delta)
 	card.queue_redraw()
@@ -325,7 +365,7 @@ func _spawn_coins() -> void:
 	var n := clampi(int(run.get("coins", 0)), 0, 14)
 	if n == 0:
 		return
-	var from := _card_to_screen(Vector2(40 + 290 + 48, 446 + 116 + 50))
+	var from := _card_to_screen(_coin_from)
 	var each := float(int(run.get("coins", 0))) / float(n)
 	for i in n:
 		var jitter := Vector2(_rng.randf_range(-40, 40), _rng.randf_range(-30, 30))
@@ -362,6 +402,9 @@ func _draw_card() -> void:
 
 func _paint_card(cv: Object) -> void:
 	var cw := card.size.x
+	if not _adv.is_empty():
+		_paint_adv(cv, cw)
+		return
 	var r := Rect2(Vector2(0, 48), Vector2(cw, _card_h - 48))
 	Art.glossy_rrect(cv, r, 60.0, Color("fff7fb"), Color(0.29, 0.1, 0.27, 0.25), 1.8, 0.0)
 	# header ribbon
@@ -616,3 +659,208 @@ func _paint_fx(fp: Object) -> void:
 		fp.draw_set_transform(c.p, c.r, Vector2(1.0, 0.35 + 0.65 * flip))
 		fp.draw_colored_polygon(Art.rrect_pts(Rect2(Vector2(-s * 0.5, -s * 0.3), Vector2(s, s * 0.6)), s * 0.15, 2), Color(c.c, a))
 	fp.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+
+
+# ====================================================================== v1.2 adventure layout
+
+func _adv_setup() -> void:
+	_best_fired = true      # adventure runs never compare against the endless best
+	_new_best = false
+	_stats = []
+	var g: Dictionary = _adv.get("granted", {}) if _adv.get("granted") is Dictionary else {}
+	var rw: Dictionary = _adv.get("reward", {}) if _adv.get("reward") is Dictionary else {}
+	var head: Array = []
+	var coins := int(g.get("coins", rw.get("coins", 0)))
+	if coins > 0:
+		head.append(["coin", "Boss reward!" if bool(_adv.get("boss", false)) else ("Level reward" if bool(_adv.get("first_clear", false)) else "Star bonus"), "+%d" % coins, Art.C_GOLD])
+	var tokens := int(g.get("tokens", rw.get("tokens", 0)))
+	if tokens > 0:
+		head.append(["star", "+%d capsule token%s" % [tokens, "s" if tokens > 1 else ""], "", Art.C_GRAPE])
+	var chests: Array = g.get("chests", [rw.get("chest")] if rw.has("chest") else [])
+	for c in chests:
+		head.append(["trophy", "%s chest!" % str(c).capitalize(), "", Art.C_CORAL])
+	if int(_adv.get("unlocked_world", 0)) > 0:
+		head.append(["star", "World %d unlocked!" % int(_adv.unlocked_world), "", Art.C_MINT])
+	if bool(_adv.get("new_best", false)) and not bool(_adv.get("first_clear", false)):
+		head.append(["trophy", "New level best!", "", Art.C_LEMON])
+	_rows = head + _rows
+	if _rows.size() > 5:
+		var extra := _rows.size() - 4
+		_rows = _rows.slice(0, 4)
+		_rows.append(["star", "+%d more rewards" % extra, "", Art.C_PINK])
+	_coin_from = Vector2(CARD_W * 0.5, 620)
+
+
+func _adv_layout(rows_h: float) -> void:
+	_y_xp = 670.0
+	_y_goal = _y_xp + (XP_H if not _xp_segs.is_empty() else 0.0)
+	_y_rows = _y_goal
+	_t_goal = T_XP + (XP_LEN + 0.35 * _xp_level_ups if not _xp_segs.is_empty() else 0.0)
+	_t_rows = _t_goal
+	var fin := bool(_adv.get("finished", false))
+	var has_next := fin and bool(_adv.get("next_unlocked", false)) and str(_adv.get("next_id", "")) != ""
+	_card_h = _y_rows + rows_h + (270.0 if has_next else 150.0)
+	card.size = Vector2(CARD_W, _card_h)
+	var by := _y_rows + rows_h + 16.0
+	play_btn.visible = false
+	home_btn.visible = false
+	next_btn.visible = has_next
+	retry_btn.visible = true
+	map_btn.visible = true
+	var x0 := (CARD_W - 560.0) * 0.5
+	if has_next:
+		next_btn.position = Vector2(x0, by)
+		by += 136.0
+	retry_btn.position = Vector2(x0, by)
+	map_btn.position = Vector2(x0 + 288.0, by)
+
+
+func _adv_star_t(i: int) -> float:
+	return T_ADV_OBJ + ADV_STEP * float(i) + 0.25
+
+
+func _adv_tick() -> void:
+	if not _adv_sfx and _t >= 0.35:
+		_adv_sfx = true
+		var fin := bool(_adv.get("finished", false))
+		var id := "level_complete" if fin else "level_fail"
+		if Audio.has_sfx(id):
+			Audio.play_sfx(id)
+		else:
+			Audio.play_sfx("milestone" if fin else "game_over")
+	var mask := int(_adv.get("mask", 0))
+	while _adv_fired < 3 and _t >= _adv_star_t(_adv_fired):
+		var i := _adv_fired
+		_adv_fired += 1
+		if mask & (1 << i):
+			var sid := "star_%d" % (i + 1)
+			Audio.play_sfx(sid if Audio.has_sfx(sid) else "reward", 1.0, -2.0)
+			Audio.haptic("light" if i < 2 else "success")
+			_spawn_confetti(_card_to_screen(_adv_star_pos(i)), 18 if i < 2 or mask != 7 else 80)
+		else:
+			Audio.play_sfx("ui_toggle", 0.8, -10.0)
+
+
+func _adv_star_pos(i: int) -> Vector2:
+	return Vector2(CARD_W * 0.5 + (float(i) - 1.0) * 150.0, 268.0 - (20.0 if i == 1 else 0.0))
+
+
+func _paint_adv(cv: Object, cw: float) -> void:
+	var fin := bool(_adv.get("finished", false))
+	var boss := bool(_adv.get("boss", false))
+	var r := Rect2(Vector2(0, 48), Vector2(cw, _card_h - 48))
+	Art.glossy_rrect(cv, r, 60.0, Color("fff7fb"), Color(0.29, 0.1, 0.27, 0.25), 1.8, 0.0)
+	var hcol := (Art.C_GOLD if boss else Art.C_MINT) if fin else Art.C_CORAL
+	# header pill sits left of the corner coin wallet (which overlaps the card's top-right)
+	var hr := Rect2(Vector2(22, 0), Vector2(cw - 206, 116))
+	Art.glossy_rrect(cv, hr, 58.0, hcol, hcol.darkened(0.4), 1.0, 1.0)
+	var title := ("BOSS DEFEATED!" if boss else "LEVEL CLEAR!") if fin else "LEVEL FAILED"
+	var tsz := 54
+	while tsz > 34 and Art.text_width(title, tsz, 700) > hr.size.x - 56.0:
+		tsz -= 2
+	Art.text(cv, hr.get_center(), title, tsz, Color.WHITE, 12, hcol.darkened(0.5), 700, 1.0)
+	var lab := "%d-%s  %s" % [int(_adv.get("world", 1)), "B" if boss else str(int(_adv.get("index", 1))), str(_adv.get("name", ""))]
+	Art.text(cv, Vector2(cw * 0.5, 156), lab, 30, Color(Art.C_TEXT, 0.75), 0, Color.BLACK, 700)
+	# stars
+	var mask := int(_adv.get("mask", 0))
+	for i in 3:
+		var c := _adv_star_pos(i)
+		var big := 64.0 if i == 1 else 54.0
+		var empty := Art.star_pts(c + Vector2(0, 5), big, big * 0.48)
+		cv.draw_colored_polygon(empty, Color(0.35, 0.2, 0.32, 0.12))
+		cv.draw_colored_polygon(Art.star_pts(c, big, big * 0.48), Color(0.86, 0.8, 0.85))
+		cv.draw_colored_polygon(Art.star_pts(c, big * 0.8, big * 0.38), Color(0.93, 0.89, 0.92))
+		var t0 := _adv_star_t(i)
+		if not (mask & (1 << i)) or _t < t0:
+			continue
+		var k := clampf((_t - t0) / 0.38, 0.0, 1.0)
+		var e := 1.0 + 2.70158 * pow(k - 1.0, 3.0) + 1.70158 * pow(k - 1.0, 2.0)   # ease-out-back
+		var sc := lerpf(2.4, 1.0, e)
+		var rot := lerpf(-0.9, 0.0, e)
+		var fly := Vector2(0, -120.0 * (1.0 - e))
+		cv.draw_set_transform(c + fly, rot, Vector2(sc, sc))
+		var a := clampf(k * 3.0, 0.0, 1.0)
+		cv.draw_colored_polygon(Art.star_pts(Vector2(0, 6), big, big * 0.48), Color(0.6, 0.35, 0.0, 0.3 * a))
+		cv.draw_colored_polygon(Art.star_pts(Vector2.ZERO, big, big * 0.48), Color(Color("e09a00"), a))
+		Art.vgrad_poly(cv, Art.star_pts(Vector2.ZERO, big * 0.84, big * 0.4), Color(Color("fff08a"), a), Color(Art.C_GOLD, a))
+		cv.draw_colored_polygon(Art.star_pts(Vector2(-big * 0.16, -big * 0.2), big * 0.22, big * 0.1), Color(1, 1, 1, 0.75 * a))
+		cv.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	# objectives
+	var objs: Array = _adv.get("objectives", [])
+	for i in objs.size():
+		var o: Dictionary = objs[i]
+		var t0 := T_ADV_OBJ + ADV_STEP * float(i)
+		var kr := clampf((_t - t0) / 0.3, 0.0, 1.0)
+		var rr := Rect2(Vector2(44, 372 + i * 66), Vector2(cw - 88, 56))
+		if kr <= 0.0:
+			cv.draw_colored_polygon(Art.rrect_pts(rr, 28), Color(Art.C_TEXT, 0.05))
+			continue
+		var done := bool(o.get("done", false))
+		var col := Art.C_MINT if done else Color(0.7, 0.64, 0.7)
+		cv.draw_colored_polygon(Art.rrect_pts(rr, 28), Color(col, (0.2 if done else 0.12) * kr))
+		var ic := rr.position + Vector2(28, 28)
+		var pop := 1.0 + 0.3 * sin(clampf((_t - t0) / 0.25, 0.0, 1.0) * PI) if done else 1.0
+		cv.draw_set_transform(ic, 0.0, Vector2(pop, pop))
+		Art.glossy_disc(cv, Vector2.ZERO, 22.0, Color(col, kr), 0.0)
+		if done:
+			Art.icon(cv, "check", Vector2.ZERO, 26.0, Color(1, 1, 1, kr))
+		else:
+			cv.draw_line(Vector2(-8, 0), Vector2(8, 0), Color(1, 1, 1, kr), 5.0, true)
+		cv.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+		var txt := str(o.get("text", ""))
+		var right := _adv_obj_value(o)
+		var fs := 26
+		while fs > 16 and Art.text_width(txt, fs, 600) > rr.size.x - 170.0:
+			fs -= 1
+		var tw := Art.text_width(txt, fs, 600)
+		Art.text(cv, rr.position + Vector2(64 + tw * 0.5, 28), txt, fs, Color(Art.C_TEXT, kr * (1.0 if done else 0.7)), 0, Color.BLACK, 600)
+		if right != "":
+			var rtw := Art.text_width(right, 24, 700)
+			Art.text(cv, Vector2(rr.end.x - 22.0 - rtw * 0.5, rr.position.y + 28), right, 24, Color(col.darkened(0.35), kr), 0, Color.BLACK, 700)
+	# score line
+	var sy := 610.0
+	var st := "SCORE  " + Art.thousands(_score_now())
+	Art.text(cv, Vector2(cw * 0.5, sy), st, 40, Color.WHITE, 10, Color("7a2a6a"), 700, 1.0)
+	_paint_xp(cv, cw)
+	# reward rows (same look as the endless panel)
+	if not _rows.is_empty():
+		var y0 := _y_rows
+		cv.draw_line(Vector2(70, y0 - 8), Vector2(cw - 70, y0 - 8), Color(Art.C_TEXT, 0.1), 3.0, true)
+		for i in _rows.size():
+			var rw: Array = _rows[i]
+			var t1 := _t_rows + ROW_GAP * i
+			var kr2 := clampf((_t - t1) / 0.3, 0.0, 1.0)
+			if kr2 <= 0.0:
+				continue
+			var x_off := pow(1.0 - kr2, 3.0) * 60.0
+			var rr2 := Rect2(Vector2(40 + x_off, y0 + 8 + i * 64), Vector2(cw - 80, 56))
+			var c2: Color = rw[3]
+			cv.draw_colored_polygon(Art.rrect_pts(rr2, 28), Color(c2, 0.16 * kr2))
+			Art.glossy_disc(cv, rr2.position + Vector2(28, 28), 22.0, Color(c2, kr2), 0.0)
+			Art.icon(cv, rw[0], rr2.position + Vector2(28, 28), 26.0, Color(1, 1, 1, kr2))
+			var txt2: String = rw[1]
+			var right2: String = rw[2]
+			var fs2 := 26
+			while fs2 > 16 and Art.text_width(txt2, fs2, 600) > rr2.size.x - 90.0 - (90.0 if right2 != "" else 0.0):
+				fs2 -= 1
+			var tw2 := Art.text_width(txt2, fs2, 600)
+			Art.text(cv, rr2.position + Vector2(64 + tw2 * 0.5, 28), txt2, fs2, Color(Art.C_TEXT, kr2), 0, Color.BLACK, 600)
+			if right2 != "":
+				var rx := rr2.end.x - 30.0
+				Art.icon(cv, "coin", Vector2(rx, rr2.position.y + 28), 30.0, Color(Art.C_GOLD, kr2))
+				var rtw2 := Art.text_width(right2, 26, 700)
+				Art.text(cv, Vector2(rx - 24 - rtw2 * 0.5, rr2.position.y + 28), right2, 26, Color(Color("b36b00"), kr2), 0, Color.BLACK, 700)
+
+
+func _adv_obj_value(o: Dictionary) -> String:
+	var ty := str(o.get("type", ""))
+	var v := int(o.get("value", 0))
+	var tg := int(o.get("target", 1))
+	match ty:
+		"finish":
+			return ""
+		"no_hit", "no_hit_boss":
+			return "%d hit%s" % [v, "" if v == 1 else "s"] if v > 0 else ""
+		"time":
+			return Art.time_text(float(v)) if bool(_adv.get("finished", false)) else ""
+	return "%d/%d" % [mini(v, 9999), tg]
