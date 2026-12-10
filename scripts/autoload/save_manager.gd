@@ -10,7 +10,7 @@ signal settings_changed(key: String, value: Variant)
 ## Emitted after reset_all() / load_game() replaced the whole data set.
 signal data_reset
 
-const SAVE_VERSION := 1
+const SAVE_VERSION := 2
 const FLUSH_DELAY := 0.75
 
 var data: Dictionary = {}
@@ -45,13 +45,17 @@ static func default_stats() -> Dictionary:
 		# v1.1
 		"total_near_misses": 0, "total_dashes": 0, "total_smashes": 0, "total_perfects": 0, "total_fevers": 0,
 		"total_zones": 0, "best_zone": 1, "total_events": 0, "capsules_opened": 0, "total_xp": 0, "goals_beaten": 0,
+		# v1.2
+		"total_powerups": 0, "total_level_clears": 0, "total_stars": 0, "total_bosses": 0, "chests_opened": 0,
+		"pass_tiers": 0, "best_pass_tier": 0, "weekly_completed": 0, "best_powerup_level": 0, "comebacks": 0,
+		"games_adventure": 0,
 	}
 
 
 static func default_data() -> Dictionary:
 	var owned := {}
 	var equipped := {}
-	for k in ["skin", "eyes", "trail", "effect", "theme"]:
+	for k in GameData.KINDS:
 		owned[k] = [GameData.DEFAULTS[k]]
 		equipped[k] = GameData.DEFAULTS[k]
 	return {
@@ -155,9 +159,13 @@ func _read_json(path: String) -> Variant:
 
 func _migrate(loaded: Dictionary) -> Dictionary:
 	var ver := int(loaded.get("version", 0))
-	# Future schema upgrades go here, stepwise: if ver < 2: ...; ver = 2
+	# Future schema upgrades go here, stepwise: if ver < 3: ...; ver = 3
 	if ver < 1:
 		ver = 1
+	if ver < 2:
+		# v1.2: "hat" kind (owned/equipped defaults come from default_data()), free-form "ext" sections and new stats
+		# are added by the merge below; nothing to transform.
+		ver = 2
 	var merged: Dictionary = _merge(default_data(), loaded)
 	merged["version"] = SAVE_VERSION
 	# sanity: defaults always owned, equipped items must be owned & known
@@ -389,7 +397,43 @@ func own(kind: String, id: String) -> void:
 		data["owned"][kind] = []
 	data["owned"][kind].append(id)
 	data["stats"]["items_owned"] = owned_count()
+	if GameData.DEFAULTS.get(kind, "") != id:
+		var newl: Array = _new_list()
+		var key := "%s:%s" % [kind, id]
+		if not newl.has(key):
+			newl.append(key)
 	mark_dirty()
+
+
+## v1.2 "NEW" markers for items acquired but not yet looked at in the Collection.
+func _new_list() -> Array:
+	var pr := section("profile")
+	if not (pr.get("new") is Array):
+		pr["new"] = []
+	return pr["new"]
+
+
+func is_new(kind: String, id: String) -> bool:
+	return _new_list().has("%s:%s" % [kind, id])
+
+
+func new_count(kind: String = "") -> int:
+	var n := 0
+	for k in _new_list():
+		if kind == "" or str(k).begins_with(kind + ":"):
+			n += 1
+	return n
+
+
+## Clears the NEW markers of one kind ("" = all).
+func mark_seen(kind: String = "") -> void:
+	var l := _new_list()
+	var before := l.size()
+	for i in range(l.size() - 1, -1, -1):
+		if kind == "" or str(l[i]).begins_with(kind + ":"):
+			l.remove_at(i)
+	if l.size() != before:
+		mark_dirty()
 
 
 func owned_count() -> int:

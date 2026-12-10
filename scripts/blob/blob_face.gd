@@ -10,6 +10,7 @@ extends Node2D
 
 const Art := preload("res://scripts/blob/blob_art.gd")
 const BatchScript := preload("res://scripts/blob/blob_batch.gd")
+const AccessoryScript := preload("res://scripts/blob/blob_accessory.gd")
 
 const INK := Color("2a1631")
 const INK_LIGHT := Color("f3e9ff")
@@ -57,6 +58,9 @@ const X_SHUT := 20     ## eyes squeezed shut (yawn / relief)
 const NP := 21
 
 var eye_style := "classic"
+## v1.2 accessory hook: hat to wear ("" = the equipped hat from Save, "none" = bare head). See blob_accessory.gd.
+var hat_override := ""
+var _acc: AccessoryScript
 var auto_blink := true
 var outline_color := Color("a8346a")
 var body_color := Color("ff7eb6")
@@ -480,6 +484,10 @@ func build(b: BatchScript, _blob) -> void:
 	_draw_eyes(eye_dx, eye_y, sw, sh, wr, hr)
 	_draw_mouth(Vector2(0, mouth_y), clampf(wr, 0.6, 1.3), spd)
 	_draw_extras(wr, hr, f)
+	# v1.2: hat / accessory on the wobbling top (same batch)
+	if _acc == null:
+		_acc = AccessoryScript.new()
+	_acc.build(b, self)
 
 	if _shield > 0.01:
 		b.xf = Transform2D.IDENTITY

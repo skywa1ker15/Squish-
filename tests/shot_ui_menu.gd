@@ -48,6 +48,9 @@ func _initialize() -> void:
 		Progress.refresh_unlocks()
 		root.get_node("Notify").clear_all()
 		Save.coins = 2500
+	if OS.get_environment("HAT") != "":
+		Save.own("hat", OS.get_environment("HAT"))
+		Save.equip("hat", OS.get_environment("HAT"))
 	var host := Node.new()
 	root.add_child(host)
 	Router.set_host(host)
@@ -76,6 +79,15 @@ func _initialize() -> void:
 				await process_frame
 				if seq > 0 and f % seq == 0:
 					root.get_texture().get_image().save_png(out.get_basename() + "_%03d.png" % f)
+	if OS.get_environment("CHEST") != "":
+		# chest opening overlay: CHEST=common|rare|epic, captured FRAMES2 frames after it opens
+		var P = root.get_node("Progress")
+		var ct := OS.get_environment("CHEST")
+		P.grant_reward({"chest": ct, "notify": false})
+		load("res://scripts/ui/chest_overlay.gd").open(Router.current, P.open_chest(ct))
+		var f3 := int(OS.get_environment("FRAMES2")) if OS.get_environment("FRAMES2") != "" else 200
+		for f in f3:
+			await process_frame
 	if OS.get_environment("DIALOG") != "":
 		var menu2 = Router.current
 		menu2.get_buttons()[OS.get_environment("DIALOG")].pressed.emit()

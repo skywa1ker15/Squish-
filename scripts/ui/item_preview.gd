@@ -5,12 +5,16 @@ extends RefCounted
 static func make(kind: String, id: String, size: Vector2, interactive: bool = false) -> Control:
 	var c: Control
 	match kind:
-		"skin", "eyes", "trail":
+		"skin", "eyes", "trail", "hat":
 			var bp := BlobPreview.new()
 			bp.interactive = interactive
 			bp.can_sleep = interactive
 			var skin := id if kind == "skin" else Save.equipped("skin")
 			var eyes := id if kind == "eyes" else Save.equipped("eyes")
+			# hats: the preview shows the hat being previewed; other kinds show the worn hat
+			bp.hat_id = id if kind == "hat" else Save.equipped("hat")
+			if bp.hat_id != "none" and kind != "trail":
+				bp.headroom = 0.22
 			if kind == "trail":
 				bp.blob_scale = 1.15
 				bp.configure(skin, eyes, id, "orbit")

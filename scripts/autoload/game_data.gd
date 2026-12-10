@@ -11,13 +11,17 @@ extends Node
 ## kind "trail" adds:  "style": same as id, "colors": Array[Color] (empty => use skin colours)
 ## kind "effect" adds: "style": same as id
 ## kind "theme" adds:  "desc": String (visuals come from ThemeStyles)
+## kind "hat" (v1.2) adds: "style": same as id, "color": Color, "color2": Color (drawn by blob_accessory.gd)
+## v1.2 unlock "pass": Goo Pass season exclusive (granted by pass tiers, never sold).
 
-const KINDS := ["skin", "eyes", "trail", "effect", "theme"]
+const KINDS := ["skin", "eyes", "trail", "effect", "theme", "hat"]
 const EYE_IDS := ["classic", "sleepy", "sparkle", "cyclops", "angry", "star", "heart", "shades", "dot", "googly"]
 const TRAIL_IDS := ["goo", "sparkle", "bubbles", "rainbow", "flame", "stars", "hearts", "neon", "snow", "pixel"]
 const EFFECT_IDS := ["pop", "confetti", "stars", "bubbles", "hearts", "fireworks"]
 const THEME_IDS := ["candy", "bubble", "neon", "ocean", "galaxy", "jungle", "crystal", "sunset", "aurora", "lava"]
-const DEFAULTS := {"skin": "classic", "eyes": "classic", "trail": "goo", "effect": "pop", "theme": "candy"}
+const DEFAULTS := {"skin": "classic", "eyes": "classic", "trail": "goo", "effect": "pop", "theme": "candy", "hat": "none"}
+const HAT_IDS := ["none", "party", "bow", "beanie", "flower", "sprout", "catears", "headphones", "chef", "sunglasses",
+	"tophat", "pirate", "horns", "wizard", "viking", "halo", "crown", "bunny", "propeller", "antenna", "jolly"]
 ## Daily modifiers: none, speed (1.3x scroll), tiny (0.8x blob radius), glass (1 HP), rich (2x droplets),
 ## split_frenzy (split cost 15), magnet_storm (more magnets), bouncy (more bounce pads, bouncier walls)
 const MODIFIER_IDS := ["none", "speed", "tiny", "glass", "rich", "split_frenzy", "magnet_storm", "bouncy"]
@@ -26,7 +30,7 @@ const RARITIES := ["common", "rare", "epic", "legendary"]
 const RARITY_COLORS := {
 	"common": Color("5ab8ff"), "rare": Color("3fd8b4"), "epic": Color("b26bff"), "legendary": Color("ffb31a"),
 }
-const KIND_NAMES := {"skin": "Skin", "eyes": "Eyes", "trail": "Trail", "effect": "Effect", "theme": "Theme"}
+const KIND_NAMES := {"skin": "Skin", "eyes": "Eyes", "trail": "Trail", "effect": "Effect", "theme": "Theme", "hat": "Hat"}
 
 # ------------------------------------------------------------------------------------------------ cosmetics
 # [id, name, rarity, price, unlock, base, secondary, pattern, gloss, translucency, glow]
@@ -58,6 +62,49 @@ const _SKINS := [
 	["inferno", "Inferno Core", "legendary", 0, "capsule", "5c0a24", "ffb01f", "lava", 0.85, 0.2, 0.65],
 	["prism", "Prism Pop", "legendary", 0, "level:20", "8ff0ff", "ff8ad8", "rainbow", 1.0, 0.45, 0.25],
 	["diamond", "Diamond Dust", "legendary", 0, "level:30", "c9ecff", "ffffff", "glitter", 1.0, 0.55, 0.35],
+	# v1.2: expressive patterns (coins, capsule, levels, achievements) + Goo Pass season exclusives
+	["gummy", "Gummy Bear", "common", 260, "coins", "ff4d5e", "ffb3a8", "solid", 1.0, 0.72, 0.05],
+	["boba", "Boba Tea", "common", 300, "coins", "e8c39e", "3b2418", "dots", 0.85, 0.35, 0.0],
+	["melon", "Melon Pop", "rare", 380, "coins", "ff6b81", "2b1a1f", "dots", 0.9, 0.3, 0.0],
+	["candycane", "Candy Cane", "rare", 420, "coins", "ff3b4e", "fff4f4", "stripes", 0.95, 0.25, 0.0],
+	["checkmate", "Checkmate", "rare", 520, "coins", "2a2840", "f5f3ff", "checker", 0.9, 0.2, 0.0],
+	["camo", "Jelly Camo", "rare", 650, "coins", "5f7f3a", "c9d98a", "marble", 0.8, 0.2, 0.0],
+	["carrara", "Carrara Marble", "rare", 700, "coins", "f4f1ec", "7d8399", "marble", 1.0, 0.3, 0.0],
+	["glitterbomb", "Glitter Bomb", "epic", 1200, "coins", "ff3d9a", "ffe066", "glitter", 1.0, 0.3, 0.2],
+	["holo", "Holo Foil", "epic", 1400, "coins", "c8f6ff", "ffb3f5", "rainbow", 1.0, 0.55, 0.2],
+	["sweetheart", "Sweetheart", "epic", 0, "level:15", "ff86b8", "ffffff", "hearts", 0.95, 0.35, 0.15],
+	["lavalamp", "Lava Lamp", "legendary", 0, "capsule", "6a2cff", "ff5fae", "lava", 0.95, 0.4, 0.5],
+	["starrynight", "Starry Night", "legendary", 0, "capsule", "0b1a4a", "ffd23f", "galaxy", 0.95, 0.25, 0.45],
+	["bossgoo", "Boss Buster", "epic", 0, "achievement:boss_1", "3a1f5c", "ff4d6d", "swirl", 0.9, 0.2, 0.35],
+	["springfizz", "Spring Fizz", "epic", 0, "pass", "ffb3e6", "b6ffda", "swirl", 0.95, 0.4, 0.15],
+	["tidal", "Tidal Wave", "epic", 0, "pass", "1fb2ff", "b5fbff", "gradient", 1.0, 0.55, 0.2],
+	["alien", "Alien Goo", "epic", 0, "pass", "1b5e3a", "7affd6", "galaxy", 0.9, 0.3, 0.45],
+	["frostbite", "Frostbite", "epic", 0, "pass", "cdeeff", "ffffff", "glitter", 1.0, 0.6, 0.3],
+]
+
+# [id, name, rarity, price, unlock, color, color2]  (v1.2 accessories; drawn in code by blob_accessory.gd)
+const _HATS := [
+	["none", "No Hat", "common", 0, "default", "ffffff", "ffffff"],
+	["party", "Party Hat", "common", 120, "coins", "ff5fa2", "ffe14d"],
+	["bow", "Big Bow", "common", 150, "coins", "ff4d7a", "ffffff"],
+	["flower", "Daisy Clip", "common", 180, "coins", "ffffff", "ffcf3a"],
+	["beanie", "Cozy Beanie", "common", 200, "coins", "4fb6ff", "fff4e0"],
+	["sprout", "Little Sprout", "common", 0, "level:4", "5ccf4a", "2f8f3a"],
+	["catears", "Cat Ears", "rare", 380, "coins", "4a3a5c", "ff9ec4"],
+	["chef", "Chef's Toque", "rare", 400, "coins", "ffffff", "e6e0ee"],
+	["headphones", "Headphones", "rare", 450, "coins", "34324a", "3fd8b4"],
+	["sunglasses", "Forehead Shades", "rare", 500, "coins", "1e1b2e", "ff6fa8"],
+	["tophat", "Top Hat", "rare", 550, "coins", "2b2438", "ff4d6d"],
+	["pirate", "Pirate Hat", "epic", 850, "coins", "2a2233", "ffd23f"],
+	["wizard", "Wizard Hat", "epic", 1000, "coins", "6a4bff", "ffe066"],
+	["horns", "Little Devil", "epic", 0, "capsule", "ff3d4f", "8a0f2a"],
+	["viking", "Viking Helm", "epic", 0, "achievement:chest_10", "a9b4c8", "fff0c8"],
+	["halo", "Angel Halo", "legendary", 0, "capsule", "ffe36b", "fff8d0"],
+	["crown", "Royal Crown", "legendary", 2500, "coins", "ffc933", "ff4d8d"],
+	["bunny", "Bunny Ears", "epic", 0, "pass", "fff6fb", "ff9ec7"],
+	["propeller", "Propeller Cap", "epic", 0, "pass", "3fb8ff", "ffd23f"],
+	["antenna", "Alien Boppers", "epic", 0, "pass", "7affd6", "ff6fe0"],
+	["jolly", "Jolly Cap", "epic", 0, "pass", "ff4057", "ffffff"],
 ]
 
 # [id, name, rarity, price, unlock]
@@ -175,6 +222,15 @@ const MISSIONS := [
 	{"id": "event_run", "kind": "run", "event": "event", "desc": "Survive %s run events in one run", "targets": [1, 2, 3, 4], "reward": 45, "icon": "sparkle", "unlock_stat": "total_events"},
 	{"id": "event_total", "kind": "total", "event": "event", "desc": "Survive %s run events", "targets": [3, 8, 15, 30], "reward": 45, "icon": "sparkle", "unlock_stat": "total_events"},
 	{"id": "best_challenge", "kind": "max", "event": "score", "dynamic": "best", "desc": "High-score challenge: score %s", "targets": [0.6, 0.8, 0.95, 1.1], "reward": 50, "icon": "trophy", "min_games": 3},
+	# v1.2: power-ups, adventure, chests, Goo Pass. "needs_adventure": offered only when Adventure mode exists.
+	# chest / pass_tier / level_clear / stars / boss progress outside runs too (Progress meta events).
+	{"id": "powerup_run", "kind": "run", "event": "powerup", "desc": "Grab %s power-ups in one run", "targets": [1, 2, 3, 5], "reward": 35, "icon": "magnet", "unlock_stat": "total_powerups"},
+	{"id": "powerup_total", "kind": "total", "event": "powerup", "desc": "Grab %s power-ups", "targets": [5, 12, 25, 50], "reward": 40, "icon": "magnet", "unlock_stat": "total_powerups"},
+	{"id": "clear_total", "kind": "total", "event": "level_clear", "desc": "Clear %s adventure levels", "targets": [1, 3, 5, 8], "reward": 50, "icon": "map", "needs_adventure": true},
+	{"id": "stars_total", "kind": "total", "event": "stars", "desc": "Earn %s adventure stars", "targets": [3, 6, 10, 15], "reward": 50, "icon": "star", "needs_adventure": true},
+	{"id": "boss_total", "kind": "total", "event": "boss", "desc": "Defeat %s bosses", "targets": [1, 1, 2, 3], "reward": 80, "icon": "skull", "needs_adventure": true, "unlock_stat": "total_level_clears"},
+	{"id": "chest_total", "kind": "total", "event": "chest", "desc": "Open %s chests", "targets": [1, 2, 4, 6], "reward": 40, "icon": "chest", "min_games": 2},
+	{"id": "pass_total", "kind": "total", "event": "pass_tier", "desc": "Climb %s Goo Pass tiers", "targets": [1, 2, 3, 5], "reward": 45, "icon": "ticket", "min_games": 2},
 ]
 
 # ------------------------------------------------------------------------------------------------ achievements
@@ -217,7 +273,109 @@ const ACHIEVEMENTS := [
 	{"id": "level_10", "name": "Rising Star", "desc": "Reach player level 10", "stat": "player_level", "target": 10, "reward": 150},
 	{"id": "level_25", "name": "Goo Veteran", "desc": "Reach player level 25", "stat": "player_level", "target": 25, "reward": 400},
 	{"id": "capsule_10", "name": "Capsule Fan", "desc": "Open 10 Goo Capsules", "stat": "capsules_opened", "target": 10, "reward": 150},
+	# v1.2
+	{"id": "power_10", "name": "Powered Up", "desc": "Grab 10 power-ups", "stat": "total_powerups", "target": 10, "reward": 75},
+	{"id": "power_100", "name": "Power Hungry", "desc": "Grab 100 power-ups", "stat": "total_powerups", "target": 100, "reward": 200},
+	{"id": "upgrade_5", "name": "Fully Charged", "desc": "Upgrade a power-up to level 5", "stat": "best_powerup_level", "target": 5, "reward": 200},
+	{"id": "clear_10", "name": "Adventurer", "desc": "Clear 10 adventure levels", "stat": "total_level_clears", "target": 10, "reward": 120},
+	{"id": "clear_60", "name": "Globetrotter", "desc": "Clear 60 adventure levels", "stat": "total_level_clears", "target": 60, "reward": 400},
+	{"id": "stars_30", "name": "Star Catcher", "desc": "Earn 30 adventure stars", "stat": "total_stars", "target": 30, "reward": 150},
+	{"id": "stars_100", "name": "Superstar", "desc": "Earn 100 adventure stars", "stat": "total_stars", "target": 100, "reward": 300},
+	{"id": "boss_1", "name": "Boss Buster", "desc": "Defeat a world boss", "stat": "total_bosses", "target": 1, "reward": 150},
+	{"id": "boss_6", "name": "World Saver", "desc": "Defeat 6 world bosses", "stat": "total_bosses", "target": 6, "reward": 500},
+	{"id": "chest_10", "name": "Treasure Hunter", "desc": "Open 10 chests", "stat": "chests_opened", "target": 10, "reward": 120},
+	{"id": "chest_50", "name": "Hoarder", "desc": "Open 50 chests", "stat": "chests_opened", "target": 50, "reward": 300},
+	{"id": "pass_10", "name": "Pass Climber", "desc": "Reach Goo Pass tier 10", "stat": "best_pass_tier", "target": 10, "reward": 100},
+	{"id": "pass_40", "name": "Season Champion", "desc": "Reach Goo Pass tier 40", "stat": "best_pass_tier", "target": 40, "reward": 400},
+	{"id": "weekly_5", "name": "Weekly Warrior", "desc": "Complete 5 weekly challenges", "stat": "weekly_completed", "target": 5, "reward": 150},
+	{"id": "hats_5", "name": "Mad Hatter", "desc": "Own 5 hats", "stat": "hats_owned", "target": 5, "reward": 120},
 ]
+
+# ------------------------------------------------------------------------------------------------ v1.2 meta
+## Profile titles: [id, name, achievement id ("" = always unlocked)]. Shown under the level badge on the menu.
+const TITLES := [
+	["rookie", "Goo Rookie", ""], ["daredevil", "Daredevil", "near_100"], ["chain", "Chain Reactor", "combo_50"],
+	["master", "Squish Master", "score_10k"], ["legend", "Legend of Goo", "score_25k"], ["untouchable", "Untouchable", "nohit_60"],
+	["marathon", "Marathoner", "survive_180"], ["devotee", "Daily Devotee", "daily_7"], ["collector", "Collector", "collector"],
+	["capsule", "Capsule Fan", "capsule_10"], ["treasure", "Treasure Hunter", "chest_10"], ["hatter", "Mad Hatter", "hats_5"],
+	["powered", "Power Hungry", "power_100"], ["wrecker", "Wrecking Ball", "smash_50"], ["adventurer", "Adventurer", "clear_10"],
+	["bossbuster", "Boss Buster", "boss_1"], ["saver", "World Saver", "boss_6"], ["superstar", "Superstar", "stars_100"],
+	["champion", "Season Champion", "pass_40"], ["veteran", "Goo Veteran", "level_25"], ["weekly", "Weekly Warrior", "weekly_5"],
+]
+
+## Power-ups (ids per V12 §2): [id, name, desc, base seconds, icon, colour]. Upgrades 0..5 with coins only.
+const POWERUPS := [
+	["magnet", "Magnet", "Pulls nearby droplets to you", 8.0, "magnet", "ff5a6a"],
+	["shield", "Shield", "Bubble that absorbs a hit", 15.0, "shield", "3fd8b4"],
+	["double", "Double Up", "x2 score and droplets", 10.0, "double", "ffb31a"],
+	["giant", "Giant Goo", "Grow huge and smash hazards", 6.0, "giant", "ff7a59"],
+	["ghost", "Ghost", "Float through walls and hazards", 5.0, "ghost", "9b6bff"],
+	["slowtime", "Slow-Mo", "The world slows to 60%", 6.0, "hourglass", "5ab8ff"],
+]
+const POWERUP_MAX := 5
+## Coins to go from level i to i + 1.
+const POWERUP_COSTS := [150, 300, 550, 900, 1400]
+
+## Goo Pass: free, 40 tiers per 28-day season; seasons cycle through these themes (exclusive cosmetics).
+const PASS_TIERS := 40
+const PASS_TIER_XP := 150
+const SEASON_DAYS := 28
+const SEASON_EPOCH := {"year": 2026, "month": 1, "day": 5}   ## a Monday; season 1 starts here
+const SEASONS := [
+	{"name": "Sweet Start", "color": Color("ff6fa8"), "skin": "springfizz", "hat": "bunny"},
+	{"name": "Splash Party", "color": Color("3fb8ff"), "skin": "tidal", "hat": "propeller"},
+	{"name": "Goo From Beyond", "color": Color("3fd8a0"), "skin": "alien", "hat": "antenna"},
+	{"name": "Frosty Fizz", "color": Color("7ab8ff"), "skin": "frostbite", "hat": "jolly"},
+]
+## Pass XP sources.
+const PASS_XP := {"run": 20, "run_score_div": 250, "run_score_cap": 40, "mission": 25, "daily": 60, "star": 12,
+	"login": 15, "weekly": 150, "level_clear": 20, "boss": 80}
+
+## Chests: coins [min, max], item chance, item rarity odds (%), token chance, shop price. Duplicate items -> coins.
+const CHESTS := {
+	"common": {"name": "Goo Chest", "coins": [40, 80], "item": 0.3, "odds": {"common": 75.0, "rare": 22.0, "epic": 3.0},
+		"token": 0.1, "price": 150, "color": Color("5ab8ff")},
+	"rare": {"name": "Rare Chest", "coins": [110, 190], "item": 0.7, "odds": {"common": 40.0, "rare": 45.0, "epic": 13.0, "legendary": 2.0},
+		"token": 0.4, "price": 400, "color": Color("3fd8b4")},
+	"epic": {"name": "Epic Chest", "coins": [260, 420], "item": 1.0, "odds": {"rare": 55.0, "epic": 37.0, "legendary": 8.0},
+		"token": 1.0, "price": 1000, "color": Color("b26bff")},
+}
+const CHEST_TYPES := ["common", "rare", "epic"]
+const CHEST_DUPE_COINS := {"common": 40, "rare": 90, "epic": 200, "legendary": 450}
+## Free chest: one every 4 hours, up to 2 stored. Its type is rolled with these odds.
+const FREE_CHEST_SECONDS := 14400
+const FREE_CHEST_MAX := 2
+const FREE_CHEST_ODDS := {"common": 80.0, "rare": 18.0, "epic": 2.0}
+## Adventure star milestones: a chest every 10 total stars (every 5th milestone is epic).
+const STAR_CHEST_STEP := 10
+
+## Shop: daily deals (3 cosmetics, discounted). Base price for items that have no coin price.
+const DEAL_COUNT := 3
+const DEAL_BASE_PRICE := {"common": 300, "rare": 650, "epic": 1300, "legendary": 2600}
+
+## Weekly challenges (3 per week, progress over the whole week, claimed manually). targets: [normal, hard].
+const WEEKLY := [
+	{"id": "w_droplets", "event": "droplet", "desc": "Collect %s droplets", "targets": [500, 900], "icon": "drop"},
+	{"id": "w_near", "event": "near_miss", "desc": "Pull off %s near misses", "targets": [60, 120], "icon": "bolt"},
+	{"id": "w_games", "event": "games", "desc": "Play %s runs", "targets": [12, 20], "icon": "play"},
+	{"id": "w_score", "event": "score_sum", "desc": "Score %s points in total", "targets": [25000, 50000], "icon": "chart"},
+	{"id": "w_fever", "event": "fever", "desc": "Go into FEVER %s times", "targets": [5, 10], "icon": "flame"},
+	{"id": "w_missions", "event": "mission", "desc": "Complete %s missions", "targets": [6, 10], "icon": "flag"},
+	{"id": "w_powerup", "event": "powerup", "desc": "Grab %s power-ups", "targets": [10, 20], "icon": "magnet"},
+	{"id": "w_chest", "event": "chest", "desc": "Open %s chests", "targets": [3, 5], "icon": "chest"},
+	{"id": "w_smash", "event": "smash", "desc": "Smash %s obstacles", "targets": [15, 30], "icon": "skull"},
+	{"id": "w_daily", "event": "daily", "desc": "Complete %s daily challenges", "targets": [3, 5], "icon": "calendar"},
+	{"id": "w_stars", "event": "stars", "desc": "Earn %s adventure stars", "targets": [6, 12], "icon": "star", "needs_adventure": true},
+	{"id": "w_clear", "event": "level_clear", "desc": "Clear %s adventure levels", "targets": [4, 8], "icon": "map", "needs_adventure": true},
+]
+## Rewards per weekly slot (slot 2 is the hard one).
+const WEEKLY_REWARDS := [
+	{"coins": 200, "pass_xp": 150},
+	{"coins": 250, "pass_xp": 150, "tokens": 1},
+	{"coins": 300, "pass_xp": 200, "chest": "rare"},
+]
+## Comeback gift after >= 3 days away.
+const COMEBACK_MIN_DAYS := 3
 
 # ------------------------------------------------------------------------------------------------ player level
 ## Titles earned at these levels (the highest reached is shown on the menu badge).
@@ -287,7 +445,14 @@ func _build() -> void:
 		var d := _base(t[0], t[1], t[2], t[3], t[4])
 		d["desc"] = t[5]
 		themes.append(d)
-	_catalog = {"skin": skins, "eyes": eyes, "trail": trails, "effect": effects, "theme": themes}
+	var hats: Array = []
+	for h in _HATS:
+		var d := _base(h[0], h[1], h[2], h[3], h[4])
+		d["style"] = h[0]
+		d["color"] = Color(h[5])
+		d["color2"] = Color(h[6])
+		hats.append(d)
+	_catalog = {"skin": skins, "eyes": eyes, "trail": trails, "effect": effects, "theme": themes, "hat": hats}
 	for k in _catalog:
 		var idx := {}
 		for it in _catalog[k]:
@@ -313,7 +478,7 @@ func get_item(kind: String, id: String) -> Dictionary:
 		return idx[id]
 	return {"id": id, "name": id.capitalize(), "price": 0, "unlock": "default", "rarity": "common",
 		"base": Color("ff7eb6"), "secondary": Color("ffd1e6"), "pattern": "solid", "gloss": 0.8, "translucency": 0.25, "glow": 0.0,
-		"style": id, "colors": [], "desc": ""}
+		"style": id, "colors": [], "desc": "", "color": Color.WHITE, "color2": Color.WHITE}
 
 
 func has_item(kind: String, id: String) -> bool:
@@ -323,6 +488,93 @@ func has_item(kind: String, id: String) -> bool:
 func modifier_info(id: String) -> Dictionary:
 	var m: Array = _MODIFIERS.get(id, _MODIFIERS["none"])
 	return {"id": id, "name": m[0], "desc": m[1], "icon": m[2]}
+
+
+## Power-up definition {"id","name","desc","base","icon","color"} ({} if unknown).
+func powerup_info(id: String) -> Dictionary:
+	for p in POWERUPS:
+		if p[0] == id:
+			return {"id": p[0], "name": p[1], "desc": p[2], "base": float(p[3]), "icon": p[4], "color": Color(p[5])}
+	return {}
+
+
+## Effect of a power-up at an upgrade level (mirrors V12 §2): duration x(1 + 0.15 lvl); shield +1 hit at 3 and 5.
+static func powerup_seconds(base: float, level: int) -> float:
+	return base * (1.0 + 0.15 * clampi(level, 0, POWERUP_MAX))
+
+
+static func powerup_effect_text(id: String, base: float, level: int) -> String:
+	if id == "shield":
+		var hits := 1 + (1 if level >= 3 else 0) + (1 if level >= 5 else 0)
+		return "%d hit%s · %.1fs" % [hits, "s" if hits > 1 else "", powerup_seconds(base, level)]
+	return "%.1fs" % powerup_seconds(base, level)
+
+
+func season_info(season: int) -> Dictionary:
+	var d: Dictionary = SEASONS[posmod(season, SEASONS.size())]
+	return {"index": season, "number": season + 1, "name": d["name"], "color": d["color"], "skin": d["skin"], "hat": d["hat"]}
+
+
+## Reward for a Goo Pass tier (grant_reward format). Seasonal exclusives at tiers 20 (skin) and 40 (hat).
+func pass_reward(season: int, tier: int) -> Dictionary:
+	var si := season_info(season)
+	if tier >= PASS_TIERS:
+		return {"item": {"kind": "hat", "id": si["hat"]}, "coins": 300}
+	if tier == 20:
+		return {"item": {"kind": "skin", "id": si["skin"]}}
+	if tier % 10 == 0:
+		return {"chest": "epic"}
+	if tier % 5 == 0:
+		return {"chest": "rare"}
+	if tier % 4 == 2:
+		return {"tokens": 1 if tier < 24 else 2}
+	if tier % 7 == 0:
+		return {"chest": "common"}
+	return {"coins": 50 + tier * 5}
+
+
+## Short label for a reward dictionary ("+120 Goo", "Rare Chest", "Bunny Ears hat"...).
+func reward_label(r: Dictionary) -> String:
+	var parts: Array = []
+	if r.has("item"):
+		var it: Dictionary = get_item(r["item"]["kind"], r["item"]["id"])
+		parts.append("%s %s" % [it.get("name", ""), KIND_NAMES.get(r["item"]["kind"], "").to_lower()])
+	if r.has("chest"):
+		parts.append(str(CHESTS.get(r["chest"], CHESTS["common"])["name"]))
+	if int(r.get("coins", 0)) > 0:
+		parts.append("+%s Goo" % format_int(int(r["coins"])))
+	if int(r.get("tokens", 0)) > 0:
+		parts.append("+%d token%s" % [int(r["tokens"]), "s" if int(r["tokens"]) > 1 else ""])
+	if int(r.get("pass_xp", 0)) > 0:
+		parts.append("+%d Pass XP" % int(r["pass_xp"]))
+	if int(r.get("xp", 0)) > 0:
+		parts.append("+%d XP" % int(r["xp"]))
+	return "  ·  ".join(parts)
+
+
+## Main icon for a reward dictionary.
+static func reward_icon(r: Dictionary) -> String:
+	if r.has("item"):
+		return "hat" if r["item"]["kind"] == "hat" else "shirt"
+	if r.has("chest"):
+		return "chest"
+	if int(r.get("tokens", 0)) > 0:
+		return "capsule"
+	return "coin"
+
+
+func weekly_template(id: String) -> Dictionary:
+	for w in WEEKLY:
+		if w["id"] == id:
+			return w
+	return {}
+
+
+func title_info(id: String) -> Dictionary:
+	for t in TITLES:
+		if t[0] == id:
+			return {"id": t[0], "name": t[1], "ach": t[2]}
+	return {"id": "rookie", "name": "Goo Rookie", "ach": ""}
 
 
 func mission_template(id: String) -> Dictionary:
@@ -364,7 +616,9 @@ func unlock_text(item: Dictionary) -> String:
 	if u.begins_with("level:"):
 		return "Reach player level %s" % u.substr(6)
 	if u == "capsule":
-		return "Goo Capsule exclusive"
+		return "Goo Capsule, chests or shop deals"
+	if u == "pass":
+		return "Goo Pass season reward"
 	return "Free"
 
 
@@ -380,6 +634,8 @@ func short_unlock_text(item: Dictionary) -> String:
 		return "Level %s" % u.substr(6)
 	if u == "capsule":
 		return "Capsule"
+	if u == "pass":
+		return "Goo Pass"
 	return unlock_text(item)
 
 

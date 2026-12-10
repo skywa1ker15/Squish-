@@ -77,6 +77,21 @@ func level_up(level: int, reward_text: String) -> void:
 	_pump()
 
 
+## v1.2: Goo Pass tier reached (works in-game as a compact pill).
+func pass_tier(tier: int, reward_text: String) -> void:
+	Audio.play_sfx("pass_tier")
+	_queue.append({"title": "Goo Pass tier %d!" % tier, "sub": reward_text, "color": Color("ffb31a"), "icon": "ticket",
+		"badge": "GOO PASS"})
+	_pump()
+
+
+## v1.2: generic reward toast (chests, comeback, weekly...).
+func reward(title: String, sub: String, icon: String = "gift", color: Color = Color("3fd8b4")) -> void:
+	Audio.play_sfx("reward")
+	_queue.append({"title": title, "sub": sub, "color": color, "icon": icon})
+	_pump()
+
+
 ## During gameplay toasts become compact pills placed below the HUD's top bar (score / hearts / combo).
 ## Game may adjust this (e.g. to sit right under its HUD top bar).
 var game_top_y := 262.0

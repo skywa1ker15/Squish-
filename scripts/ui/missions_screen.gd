@@ -1,6 +1,7 @@
 extends "res://scripts/ui/screen_base.gd"
 ## Missions (next score goal, 3 active missions with progress bars & rewards, one free reroll per day) +
-## Achievements tab (progress, rewards, cosmetic unlocks).
+## Weekly tab (3 challenges per Monday-based week, claim for Goo / Pass XP / tokens / chest) +
+## Achievements tab (progress, rewards, cosmetic and title unlocks).
 
 const TabBarScript := preload("res://scripts/ui/tab_bar.gd")
 const BarScript := preload("res://scripts/ui/candy_bar.gd")
@@ -10,6 +11,8 @@ const ICON_COLORS := [Color("ff6fa8"), Color("5ab8ff"), Color("9b6bff")]
 var tab_bar: PanelContainer
 ## Test hook: reroll buttons of the visible mission cards (index -> Button).
 var reroll_buttons := {}
+## Test hook: claim buttons of the visible weekly challenges (index -> Button).
+var weekly_buttons := {}
 var _list: VBoxContainer
 
 
@@ -17,7 +20,8 @@ func _build() -> void:
 	add_header("MISSIONS")
 	tab_bar = TabBarScript.new()
 	tab_bar.active_style = "accent"
-	tab_bar.setup([["MISSIONS", "flag"], ["ACHIEVEMENTS", "trophy"]], 1 if params.get("tab", "") == "achievements" else 0)
+	var start: int = {"weekly": 1, "achievements": 2}.get(str(params.get("tab", "")), 0)
+	tab_bar.setup([["MISSIONS", "flag"], ["WEEKLY", "calendar"], ["AWARDS", "trophy"]], start)
 	tab_bar.tab_changed.connect(func(_i: int) -> void: _show())
 	column.add_child(tab_bar)
 	UiKit.pop_in(tab_bar, 0.08)
@@ -35,6 +39,8 @@ func _show() -> void:
 	_clear()
 	if tab_bar.current == 0:
 		_show_missions()
+	elif tab_bar.current == 1:
+		_show_weekly()
 	else:
 		_show_achievements()
 
@@ -180,6 +186,114 @@ func _icon_disc(icon_name: String, col: Color, sz: float) -> Control:
 	return pc
 
 
+func _show_weekly() -> void:
+	weekly_buttons = {}
+	var head := UiKit.panel(Color("eef6ff"), 40, 22)
+	var hh := HBoxContainer.new()
+	hh.add_theme_constant_override("separation", 18)
+	head.add_child(hh)
+	hh.add_child(_icon_disc("calendar", UiKit.C_SKY, 96))
+	var hv := VBoxContainer.new()
+	hv.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	hv.add_theme_constant_override("separation", 4)
+	hh.add_child(hv)
+	var hl := UiKit.label("WEEKLY CHALLENGES", 30, UiKit.C_TEXT)
+	hl.add_theme_font_override("font", UiKit.font(800))
+	hv.add_child(hl)
+	var secs: int = Progress.weekly_seconds_left()
+	var left := ("%dd %dh" % [secs / 86400, (secs % 86400) / 3600]) if secs >= 86400 else ("%dh %02dm" % [secs / 3600, (secs % 3600) / 60])
+	var sub := UiKit.label("New challenges in %s" % left, 23, UiKit.C_MUTED)
+	hv.add_child(sub)
+	_list.add_child(head)
+	UiKit.pop_in(head, 0.03)
+	var i := 0
+	for w in Progress.get_weekly():
+		var card := _weekly_card(w)
+		_list.add_child(card)
+		UiKit.pop_in(card, 0.08 + i * 0.07)
+		i += 1
+	var shield := "Streak shield: one missed day per week is forgiven for your daily streaks"
+	shield += " (ready this week)." if Progress.streak_shield_ready("daily") else " (used this week)."
+	var info := UiKit.panel(Color(1, 1, 1, 0.55), 36, 22)
+	var ib := HBoxContainer.new()
+	ib.add_theme_constant_override("separation", 16)
+	info.add_child(ib)
+	var ic := UiIcon.make("shield", 52, UiKit.C_SKY)
+	ic.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	ib.add_child(ic)
+	var l := UiKit.label(shield, 23, UiKit.C_TEXT)
+	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	l.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	ib.add_child(l)
+	_list.add_child(info)
+	UiKit.pop_in(info, 0.3)
+
+
+func _weekly_card(w: Dictionary) -> Control:
+	var done := bool(w["done"])
+	var claimed := bool(w["claimed"])
+	var tint: Color = Color("ff7a59") if bool(w.get("hard", false)) else UiKit.C_SKY
+	var p := UiKit.panel(Color("f0fff9") if done and not claimed else Color(1, 1, 1, 0.96), 40, 22)
+	var hb := HBoxContainer.new()
+	hb.add_theme_constant_override("separation", 18)
+	p.add_child(hb)
+	hb.add_child(_icon_disc("check" if claimed else str(w.get("icon", "star")), UiKit.C_MINT if done else tint, 96))
+	var vb := VBoxContainer.new()
+	vb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	vb.add_theme_constant_override("separation", 8)
+	hb.add_child(vb)
+	var k := UiKit.label("HARD" if bool(w.get("hard", false)) else "THIS WEEK", 20, tint.darkened(0.1))
+	k.add_theme_font_override("font", UiKit.font(800))
+	vb.add_child(k)
+	var d := UiKit.label(str(w["desc"]), 28, UiKit.C_TEXT)
+	d.add_theme_font_override("font", UiKit.font(700))
+	d.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	vb.add_child(d)
+	var rw := UiKit.chip(str(w["reward_text"]), Color("ffb020"), Color.WHITE, GameData.reward_icon(w["reward"]), 19)
+	rw.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	vb.add_child(rw)
+	var bar: Control = BarScript.new()
+	bar.custom_minimum_size = Vector2(0, 34)
+	bar.max_value = float(w["target"])
+	bar.value = float(w["progress"])
+	bar.fill_color = UiKit.C_MINT if done else tint
+	if claimed:
+		bar.text_override = "CLAIMED"
+	vb.add_child(bar)
+	bar.animate_in(0.2)
+	if done and not claimed:
+		var b := UiKit.button("CLAIM", "accent", 28, Vector2(140, 84))
+		b.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		scroll_safe(b)
+		var idx := int(w["index"])
+		b.pressed.connect(func() -> void:
+			if was_drag(b):
+				return
+			_claim_weekly(idx, b))
+		hb.add_child(b)
+		weekly_buttons[idx] = b
+	return p
+
+
+func _claim_weekly(index: int, b: Control) -> void:
+	var res: Dictionary = Progress.claim_weekly(index)
+	if res.is_empty():
+		Audio.play_sfx("error")
+		return
+	Audio.play_sfx("reward")
+	Audio.haptic("success")
+	confetti_burst(b.get_global_rect().get_center(), 60)
+	Notify.toast("Weekly reward: %s" % GameData.reward_label(GameData.WEEKLY_REWARDS[mini(index, GameData.WEEKLY_REWARDS.size() - 1)]), UiKit.C_MINT, "trophy")
+	var opened: Array = []
+	for t in res.get("chests", []):
+		var o: Dictionary = Progress.open_chest(str(t))
+		if not o.is_empty():
+			opened.append(o)
+	_show()
+	if not opened.is_empty():
+		load("res://scripts/ui/chest_overlay.gd").open(self, opened)
+
+
 func _show_achievements() -> void:
 	var achs: Array = Progress.get_achievements()
 	var got := 0
@@ -243,6 +357,11 @@ func _ach_row(a: Dictionary) -> Control:
 	var d := UiKit.label(str(a["desc"]), 23, UiKit.C_MUTED)
 	d.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	vb.add_child(d)
+	for t in GameData.TITLES:
+		if str(t[2]) == str(a.get("id", "")):
+			var tc := UiKit.chip("Title: %s" % t[1], UiKit.C_GRAPE if unlocked else Color("cdb9c6"), Color.WHITE, "crown", 20)
+			tc.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+			vb.add_child(tc)
 	var item: Dictionary = a.get("item", {})
 	if not item.is_empty():
 		var it: Dictionary = GameData.get_item(item["kind"], item["id"])

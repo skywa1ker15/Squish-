@@ -161,6 +161,13 @@ func _calendar_card() -> Control:
 	_timer_label = UiKit.label("", 24, UiKit.C_MUTED)
 	_timer_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_claim_box.add_child(_timer_label)
+	# v1.2 streak shield: one missed day per week doesn't break the login streak
+	if Progress.has_method("streak_shield_ready"):
+		var ready: bool = Progress.streak_shield_ready("login")
+		var sh := UiKit.chip("Streak shield ready: 1 missed day / week is forgiven" if ready else "Streak shield used this week",
+			UiKit.C_SKY if ready else Color("cdb9c6"), Color.WHITE, "shield", 19)
+		sh.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+		_claim_box.add_child(sh)
 	_refresh_calendar()
 	UiKit.pop_in(p, 0.14)
 	return p

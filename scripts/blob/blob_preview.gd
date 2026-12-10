@@ -22,6 +22,11 @@ var can_sleep := true      ## idle mode: fall asleep after SLEEP_AFTER seconds w
 
 const SLEEP_AFTER := 16.0
 
+## v1.2 accessory hook: hat shown on this preview ("" = equipped hat, "none" = bare head). headroom (0..0.4)
+## lowers and shrinks the blob a little so tall hats stay inside the rect.
+var hat_id := ""
+var headroom := 0.0
+
 var blob: Blob
 var trail: BlobTrail
 var _cw := CollisionWorld.new()
@@ -84,7 +89,7 @@ func _on_resized() -> void:
 func _build(pop: bool) -> void:
 	var sz := _preview_size()
 	_built_size = sz
-	var key := "%s|%s|%s|%s|%.2f" % [skin_id, eye_id, trail_id, mode, blob_scale]
+	var key := "%s|%s|%s|%s|%.2f|%s" % [skin_id, eye_id, trail_id, mode, blob_scale, hat_id]
 	if blob == null:
 		blob = BlobScript.new()
 		blob.point_count = 14
@@ -101,14 +106,17 @@ func _build(pop: bool) -> void:
 		blob.floor_y = INF
 		blob.draw_shadow = false
 	else:
-		_r = maxf(m * 0.38 * blob_scale, 8.0)
+		_r = maxf(m * 0.38 * blob_scale * (1.0 - headroom * 0.5), 8.0)
 		# rest the body slightly below centre so the face sits in the middle of the card
-		_home = Vector2(sz.x * 0.5, sz.y * 0.5 + _r * 0.08)
+		_home = Vector2(sz.x * 0.5, sz.y * 0.5 + _r * (0.08 + headroom * 1.2))
 		_cw.bounds = Rect2(Vector2(-_r, -_r * 3.0), sz + Vector2(2.0 * _r, _r * 3.0))
 		_cw.clear()
 		blob.floor_y = _home.y + _r * 0.89 + 1.0
 		blob.draw_shadow = true
 	blob.init_blob(_home, _r, skin_id, eye_id)
+	var face = blob.get_node_or_null("Face")
+	if face != null and "hat_override" in face:
+		face.hat_override = hat_id
 	if pop or key != _built_key and _built_key != "":
 		blob.play_spawn()
 	_built_key = key

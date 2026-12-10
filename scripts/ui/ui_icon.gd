@@ -4,12 +4,14 @@ extends Control
 ## pause, play, back, home, restart, settings, star, coin, heart, lock, check, music, sound, vibrate, trophy,
 ## calendar, palette, shirt, chart, split, squeeze, gift, close, drop, eye, sparkle, flag, target, clock, bolt
 ## (+ plus, info, skull, sound_off, music_off, flame, capsule, dice, crown)
+## (+ v1.2 meta: chest, ticket, hat, map, magnet, shield, double, giant, ghost, hourglass, cart)
 ## All geometry is built in pixel space (no scaled transforms) so antialiased edges stay crisp at any size.
 
 const ICONS := ["pause", "play", "back", "home", "restart", "settings", "star", "coin", "heart", "lock", "check",
 	"music", "sound", "vibrate", "trophy", "calendar", "palette", "shirt", "chart", "split", "squeeze", "gift",
 	"close", "drop", "eye", "sparkle", "flag", "target", "clock", "bolt", "plus", "info", "skull", "sound_off", "music_off",
-	"flame", "capsule", "dice", "crown"]
+	"flame", "capsule", "dice", "crown", "chest", "ticket", "hat", "map", "magnet", "shield", "double", "giant",
+	"ghost", "hourglass", "cart"]
 
 var icon := "star":
 	set(v):
@@ -419,6 +421,116 @@ func _draw_icon() -> void:
 			_round_poly([0.12, 0.3, 0.32, 0.5, 0.5, 0.2, 0.68, 0.5, 0.88, 0.3, 0.8, 0.78, 0.2, 0.78], 0.06, c)
 			if not _flat:
 				_disc(_p(0.5, 0.6), 0.06 * _s, d)
+		"chest":
+			_rrect(0.12, 0.44, 0.88, 0.86, 0.07, c)
+			var lid := PackedVector2Array()
+			for i in 17:
+				var a := PI + PI * i / 16.0
+				lid.append(_p(0.5 + cos(a) * 0.38, 0.42 + sin(a) * 0.22))
+			lid.append(_p(0.88, 0.46))
+			lid.append(_p(0.12, 0.46))
+			_fill(lid, c)
+			if not _flat:
+				_rrect(0.12, 0.43, 0.88, 0.5, 0.0, d)
+				_rrect(0.42, 0.38, 0.58, 0.6, 0.04, d)
+				_disc(_p(0.5, 0.5), 0.035 * _s, c)
+		"ticket":
+			var tk := PackedVector2Array()
+			for q in [[0.1, 0.26], [0.9, 0.26]]:
+				tk.append(_p(q[0], q[1]))
+			for i in 9:
+				var a := -PI * 0.5 - PI * i / 8.0
+				tk.append(_p(0.9 + cos(a) * 0.08, 0.5 + sin(a) * 0.08))
+			tk.append(_p(0.9, 0.74))
+			tk.append(_p(0.1, 0.74))
+			for i in 9:
+				var a := PI * 0.5 - PI * i / 8.0
+				tk.append(_p(0.1 + cos(a) * 0.08, 0.5 + sin(a) * 0.08))
+			_fill(tk, c)
+			if not _flat:
+				for i in 4:
+					_disc(_p(0.66, 0.33 + i * 0.113), 0.022 * _s, d)
+				_fill(_star_pts(_p(0.4, 0.5), 0.15 * _s, 0.065 * _s), d)
+		"hat":
+			_ellipse(_p(0.5, 0.74), 0.4 * _s, 0.1 * _s, c)
+			_round_poly([0.28, 0.74, 0.32, 0.2, 0.68, 0.2, 0.72, 0.74], 0.05, c)
+			if not _flat:
+				_rrect(0.31, 0.56, 0.69, 0.66, 0.0, d)
+		"map":
+			_round_poly([0.1, 0.22, 0.36, 0.14, 0.64, 0.24, 0.9, 0.16, 0.9, 0.78, 0.64, 0.86, 0.36, 0.76, 0.1, 0.84], 0.04, c)
+			if not _flat:
+				_stroke(_pts([0.36, 0.16, 0.36, 0.76]), 0.03 * _s, d)
+				_stroke(_pts([0.64, 0.24, 0.64, 0.84]), 0.03 * _s, d)
+				_stroke(_pts([0.2, 0.66, 0.34, 0.52, 0.5, 0.6, 0.64, 0.42]), 0.045 * _s, d)
+				_stroke(_pts([0.68, 0.3, 0.8, 0.42]), 0.045 * _s, d)
+				_stroke(_pts([0.8, 0.3, 0.68, 0.42]), 0.045 * _s, d)
+		"magnet":
+			_arc(_p(0.5, 0.46), 0.25 * _s, 0.0, PI, 0.2 * _s, c, false)
+			_rrect(0.15, 0.2, 0.35, 0.47, 0.0, c)
+			_rrect(0.65, 0.2, 0.85, 0.47, 0.0, c)
+			if not _flat:
+				_rrect(0.15, 0.14, 0.35, 0.3, 0.03, d)
+				_rrect(0.65, 0.14, 0.85, 0.3, 0.03, d)
+			else:
+				_rrect(0.15, 0.14, 0.35, 0.3, 0.03, c)
+				_rrect(0.65, 0.14, 0.85, 0.3, 0.03, c)
+		"shield":
+			var sh := PackedVector2Array()
+			sh.append(_p(0.5, 0.1))
+			for i in 13:
+				var t := i / 12.0
+				var q := Vector2(0.84, 0.22).lerp(Vector2(0.84, 0.66), t).lerp(Vector2(0.84, 0.66).lerp(Vector2(0.5, 0.9), t), t)
+				sh.append(_p(q.x, q.y))
+			for i in range(11, -1, -1):
+				var t := i / 12.0
+				var q := Vector2(0.16, 0.22).lerp(Vector2(0.16, 0.66), t).lerp(Vector2(0.16, 0.66).lerp(Vector2(0.5, 0.9), t), t)
+				sh.append(_p(q.x, q.y))
+			_fill(sh, c)
+			if not _flat:
+				_fill(_star_pts(_p(0.5, 0.45), 0.17 * _s, 0.075 * _s), d)
+		"double":
+			_stroke(_pts([0.1, 0.5, 0.32, 0.74]), 0.08 * _s, c)
+			_stroke(_pts([0.32, 0.5, 0.1, 0.74]), 0.08 * _s, c)
+			var tc := _p(0.66, 0.36)
+			var two := PackedVector2Array()
+			for k in 15:
+				var a := PI * 1.08 + PI * 1.17 * k / 14.0
+				two.append(tc + Vector2(cos(a), sin(a)) * 0.18 * _s)
+			two.append(_p(0.46, 0.8))
+			two.append(_p(0.88, 0.8))
+			_stroke(two, 0.11 * _s, c)
+		"giant":
+			_stroke(_pts([0.12, 0.34, 0.12, 0.12, 0.34, 0.12]), 0.08 * _s, c)
+			_stroke(_pts([0.66, 0.12, 0.88, 0.12, 0.88, 0.34]), 0.08 * _s, c)
+			_stroke(_pts([0.12, 0.66, 0.12, 0.88, 0.34, 0.88]), 0.08 * _s, c)
+			_stroke(_pts([0.66, 0.88, 0.88, 0.88, 0.88, 0.66]), 0.08 * _s, c)
+			_stroke(_pts([0.2, 0.2, 0.36, 0.36]), 0.07 * _s, c)
+			_stroke(_pts([0.8, 0.8, 0.64, 0.64]), 0.07 * _s, c)
+			_ellipse(_p(0.5, 0.52), 0.2 * _s, 0.17 * _s, c)
+		"ghost":
+			var gh := PackedVector2Array()
+			for i in 17:
+				var a := PI + PI * i / 16.0
+				gh.append(_p(0.5 + cos(a) * 0.32, 0.44 + sin(a) * 0.32))
+			for i in 13:
+				var t := i / 12.0
+				gh.append(_p(0.82 - t * 0.64, 0.84 - absf(sin(t * PI * 3.0)) * 0.08))
+			_fill(gh, c)
+			if not _flat:
+				_ellipse(_p(0.4, 0.44), 0.05 * _s, 0.075 * _s, d)
+				_ellipse(_p(0.6, 0.44), 0.05 * _s, 0.075 * _s, d)
+		"hourglass":
+			_rrect(0.2, 0.1, 0.8, 0.2, 0.04, c)
+			_rrect(0.2, 0.8, 0.8, 0.9, 0.04, c)
+			_fill(_pts([0.28, 0.2, 0.72, 0.2, 0.54, 0.5, 0.72, 0.8, 0.28, 0.8, 0.46, 0.5]), c)
+			if not _flat:
+				_fill(_pts([0.36, 0.28, 0.64, 0.28, 0.5, 0.44]), d)
+				_fill(_pts([0.5, 0.6, 0.66, 0.76, 0.34, 0.76]), d)
+		"cart":
+			_stroke(_pts([0.06, 0.18, 0.2, 0.18, 0.3, 0.64, 0.8, 0.64]), 0.08 * _s, c)
+			_round_poly([0.24, 0.28, 0.9, 0.28, 0.82, 0.56, 0.3, 0.56], 0.04, c)
+			_disc(_p(0.36, 0.8), 0.085 * _s, c)
+			_disc(_p(0.74, 0.8), 0.085 * _s, c)
 		_:
 			_disc(_p(0.5, 0.5), 0.35 * _s, c)
 

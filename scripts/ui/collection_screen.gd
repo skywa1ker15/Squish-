@@ -1,11 +1,12 @@
 extends "res://scripts/ui/screen_base.gd"
-## Collection: tabs skins / eyes / trails / effects; grid of live-preview cards; buy (confirm) / equip.
+## Collection: tabs skins / hats / eyes / trails / effects; grid of live-preview cards; buy (confirm) / equip.
+## Items acquired since the tab was last viewed carry a NEW ribbon (cleared once seen).
 
 const CardScript := preload("res://scripts/ui/item_card.gd")
 const TabBarScript := preload("res://scripts/ui/tab_bar.gd")
 const ItemPreview := preload("res://scripts/ui/item_preview.gd")
 
-const TABS := [["SKINS", "shirt", "skin"], ["EYES", "eye", "eyes"], ["TRAILS", "sparkle", "trail"], ["FX", "star", "effect"]]
+const TABS := [["SKINS", "shirt", "skin"], ["HATS", "hat", "hat"], ["EYES", "eye", "eyes"], ["TRAILS", "sparkle", "trail"], ["FX", "star", "effect"]]
 
 var tab_bar: PanelContainer
 var _grid: GridContainer
@@ -69,6 +70,8 @@ func _show(kind: String) -> void:
 		UiKit.pop_in(card, 0.05 + i * 0.025)
 		i += 1
 	_update_counter()
+	if Save.has_method("mark_seen"):
+		Save.mark_seen(kind)
 
 
 func _update_counter() -> void:

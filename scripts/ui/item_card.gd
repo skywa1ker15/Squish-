@@ -59,6 +59,16 @@ func setup(p_kind: String, p_id: String, card_size: Vector2) -> void:
 	gem.position = Vector2(16, 16)
 	gem.visible = it.get("rarity", "common") != "common"
 	add_child(gem)
+	# v1.2: "NEW" ribbon for items acquired since the collection tab was last viewed
+	if Save.has_method("is_new") and Save.is_new(kind, item_id):
+		var nc := UiKit.chip("NEW", Color("ff3d5e"), Color.WHITE, "", 18)
+		var nsb := nc.get_theme_stylebox("panel") as StyleBoxFlat
+		nsb.border_color = Color.WHITE
+		nsb.set_border_width_all(3)
+		nc.position = Vector2(8, 8)
+		nc.rotation = -0.12
+		add_child(nc)
+		gem.visible = false
 	_lock = PanelContainer.new()
 	var lsb := StyleBoxFlat.new()
 	lsb.bg_color = Color(UiKit.C_TEXT, 0.78)
