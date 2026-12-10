@@ -8,6 +8,7 @@ just to encode OGG Vorbis). All material is original and royalty-free.
     python3 tools/gen_audio.py                 # everything
     python3 tools/gen_audio.py sfx             # only sound effects
     python3 tools/gen_audio.py music [names]   # only (some) music loops
+    python3 tools/gen_audio.py check           # objective QA report (peak/RMS/loudness/DC/clicks/seams/size)
 
 SFX:   44.1 kHz, 16-bit, mono WAV, peak-normalised to -3 dBFS, faded in/out (no clicks).
 Music: 44.1 kHz stereo OGG Vorbis ~96 kbps, seamless loops. Each song is rendered with a tail of two bars;
@@ -16,6 +17,7 @@ Music: 44.1 kHz stereo OGG Vorbis ~96 kbps, seamless loops. Each song is rendere
 """
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -377,11 +379,18 @@ def t_smack(rng, fc=1400.0, tau=0.011):
 	return lpf(noise(n, rng), fc, 0.9) * env_exp(n, tau, a=0.0004)
 
 
-def t_thump(f0=170.0, f1=55.0, tau=0.05, punch=0.012):
+def t_thump(f0=170.0, f1=55.0, tau=0.05, punch=0.012, knock=0.8):
+	"""Pitch-dropping body thump + a harmonic 'knock' (saturated 2nd/3rd partials, fast decay): the low body
+	carries weight on headphones, the knock makes the impact read on small phone speakers (which roll off
+	below ~300 Hz)."""
 	n = ns(tau * 5 + 0.01)
 	t = tv(n)
 	f = f1 + (f0 - f1) * np.exp(-t / punch)
-	return osc(f, n) * env_exp(n, tau, a=0.0006)
+	ph = TAU * phase(f, n)
+	body = np.sin(ph) * env_exp(n, tau, a=0.0006)
+	kn = (np.tanh(2.6 * np.sin(ph)) * 0.6 + 0.45 * np.sin(2 * ph + 0.4) + 0.3 * np.sin(3 * ph + 1.1))
+	kn *= env_exp(n, min(tau, 0.04) * 0.55, a=0.0006)
+	return body + knock * kn
 
 
 def t_crunch(rng, tau=0.03, rate=5200.0, fc=4200.0):
@@ -512,7 +521,22 @@ def whoosh_noise(n, rng, f0, f1, f2=None, q=1.3, peak=0.4, shape=1.4):
 	return x * env_hump(n, peak, shape)
 
 
-def finish(x, rev=0.0, rt=0.4, hp=40.0, loud=-13.0, drive=1.3, lp=12500.0, fo=0.015, seed=3, tail_db=-48.0,
+def pw(x):
+	"""'Phone weighting' for loudness: 2-pole high-pass at 150 Hz (small speakers roll off below ~200-300 Hz)
+	plus a gentle presence lift (+3 dB around 2-5 kHz), roughly what a K-weighted meter on a phone would see."""
+	y = svf(x, 150.0, 0.6, "hp")
+	return y + 0.4 * svf(y, 3200.0, 0.5, "bp")
+
+
+def st_loud(x, win=0.04):
+	"""Max short-term (win s) RMS of the phone-weighted signal, dBFS."""
+	y = pw(np.asarray(x, dtype=np.float64))
+	w = min(len(y), ns(win))
+	c = np.cumsum(np.concatenate([[0.0], y * y]))
+	return 10 * math.log10(max(1e-12, float(np.max(c[w:] - c[:-w]) / w)))
+
+
+def finish(x, rev=0.0, rt=0.4, hp=70.0, loud=-13.0, drive=1.3, lp=12500.0, fo=0.015, seed=3, tail_db=-48.0,
 		max_len=1.15, ceil_db=-1.0, max_limit_db=3.5):
 	"""Saturate, room, tame highs, trim, then normalise by short-term loudness with a soft peak ceiling."""
 	x = np.asarray(x, dtype=np.float64)
@@ -535,10 +559,9 @@ def finish(x, rev=0.0, rt=0.4, hp=40.0, loud=-13.0, drive=1.3, lp=12500.0, fo=0.
 		x = x[:ns(max_len)]
 		fo = max(fo, 0.2)
 	x = fades(x.copy(), 0.0006, fo)
-	# loudness: max 40 ms RMS -> `loud` dBFS, but never push peaks more than `max_limit_db` into the ceiling
-	w = min(len(x), ns(0.04))
-	c = np.cumsum(np.concatenate([[0.0], x * x]))
-	st = math.sqrt(max(1e-12, float(np.max(c[w:] - c[:-w]) / w)))
+	# loudness: max 40 ms RMS of the phone-weighted signal (see pw()) -> `loud` dBFS, but never push peaks
+	# more than `max_limit_db` into the ceiling. Weighting = sub-bass the device cannot play does not count.
+	st = 10 ** (st_loud(x) / 20.0)
 	ceil = 10 ** (ceil_db / 20.0)
 	g = min(10 ** (loud / 20.0) / st, ceil * 10 ** (max_limit_db / 20.0) / max(1e-9, np.max(np.abs(x))))
 	x = x * g
@@ -550,14 +573,12 @@ def finish(x, rev=0.0, rt=0.4, hp=40.0, loud=-13.0, drive=1.3, lp=12500.0, fo=0.
 
 
 def sfx_stats(x):
-	w = ns(0.04)
-	c = np.cumsum(np.concatenate([[0.0], x * x]))
-	st = math.sqrt(max(1e-12, float(np.max(c[w:] - c[:-w]) / w))) if len(x) > w else float(np.sqrt(np.mean(x * x)))
-	spec = np.abs(np.fft.rfft(x * np.hanning(len(x))))
+	"""-> (phone-weighted short-term loudness dB, spectral centroid Hz, >8 kHz energy share, <100 Hz energy share)"""
+	spec = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
 	fr = np.fft.rfftfreq(len(x), 1.0 / SR)
-	cen = float(np.sum(fr * spec) / max(1e-9, np.sum(spec)))
-	hi = float(np.sum(spec[fr > 8000] ** 2) / max(1e-9, np.sum(spec ** 2)))
-	return 20 * math.log10(st), cen, hi
+	tot = max(1e-12, float(np.sum(spec)))
+	cen = float(np.sum(fr * spec) / tot)
+	return st_loud(x), cen, float(np.sum(spec[fr > 8000]) / tot), float(np.sum(spec[fr < 100]) / tot)
 
 
 # -------------------------------------------------------------------------------------- movement / impacts
@@ -632,11 +653,11 @@ def s_wall(v):
 	n = ns(0.24)
 	t = tv(n)
 	out = np.zeros(n)
-	place(out, t_thump(rng.uniform(120, 145), 55, 0.045, 0.01), 0.0, 1.0)
+	place(out, t_thump(rng.uniform(130, 155), 82, 0.04, 0.01), 0.0, 0.7)
 	place(out, t_smack(rng, rng.uniform(1000, 1500), 0.014), 0.0, 0.75)
 	f0 = glide(rng.uniform(150, 175), 90, n, 0.5)
 	out += goo(n, f0, ["uh", "oh", "ah"][v % 3], "oo", rng, breath=0.5) * env_exp(n, 0.03, a=0.002) * 0.5
-	return finish(out, rev=0.04, rt=0.25, drive=1.8, loud=-14)
+	return finish(out, rev=0.04, rt=0.25, drive=1.8, hp=110.0, loud=-15)
 
 
 def s_squeeze():
@@ -686,10 +707,10 @@ def s_merge():
 	sl = goo(n, glide(130, 230, n, 0.8) * (1 + 0.05 * np.sin(TAU * 18 * t)), "oo", "ah", rng, breath=0.5, shape=1.2)
 	out += sl * env_hump(n, 0.55, 1.2) * 0.6
 	out += bubbles(n, rng, 5, 0.02, 0.3, 300, 650, 0.25)
-	place(out, t_thump(130, 50, 0.07), 0.3, 0.9)
+	place(out, t_thump(140, 68, 0.06), 0.3, 0.7)
 	place(out, t_smack(rng, 900, 0.02), 0.3, 0.5)
 	out += sparkle(n, rng, 3, 0.33, 0.45, 2800, 4500, 0.08)
-	return finish(out, rev=0.08, loud=-13)
+	return finish(out, rev=0.08, hp=90.0, loud=-14)
 
 
 def s_hit(v):
@@ -699,11 +720,11 @@ def s_hit(v):
 	out = np.zeros(n)
 	place(out, t_click(rng, rng.uniform(1700, 2400), 0.8, 0.004), 0.0, 0.8)
 	place(out, t_crunch(rng, 0.025, rng.uniform(3500, 5500), 3600), 0.0, 0.55)
-	place(out, t_thump(rng.uniform(170, 210), 46, 0.09, 0.014), 0.0, 1.0)
+	place(out, t_thump(rng.uniform(170, 210), 62, 0.08, 0.014), 0.0, 0.75)
 	f0 = glide(rng.uniform(290, 340), rng.uniform(170, 200), n, 0.5)
 	oof = goo(n, f0, "ah", "uh", rng, breath=0.25, shape=0.5) * env_exp(n, 0.07, a=0.008)
 	place(out, oof, 0.012, 0.55)
-	return finish(out, rev=0.07, rt=0.3, drive=2.0, loud=-11.5)
+	return finish(out, rev=0.07, rt=0.3, drive=2.0, hp=80.0, loud=-12)
 
 
 def s_death():
@@ -814,7 +835,7 @@ def s_collect(v):
 	place(out, pluck_pop(hz(a), 0.3, 0.09), 0.012, 0.55)
 	place(out, pluck_pop(hz(b), 0.35, 0.13), 0.045, 0.45)
 	out += sparkle(n, rng, 4, 0.05, 0.2, 3000, 6000, 0.08)
-	return finish(out, rev=0.08, rt=0.35, drive=1.2, loud=-14)
+	return finish(out, rev=0.08, rt=0.35, drive=1.2, loud=-13)
 
 
 def s_combo():
@@ -1159,15 +1180,6 @@ def s_ui_click():
 	return finish(out, rev=0.0, drive=1.1, loud=-14)
 
 
-def s_ui_back():
-	rng = np.random.default_rng(171)
-	n = ns(0.16)
-	out = np.zeros(n)
-	place(out, tick(1100, rng), 0.0, 0.9)
-	place(out, tick(800, rng), 0.055, 0.8)
-	return finish(out, rev=0.0, drive=1.1, loud=-14)
-
-
 def s_ui_toggle():
 	rng = np.random.default_rng(172)
 	n = ns(0.16)
@@ -1183,20 +1195,6 @@ def coin(f, n, tau=0.13):
 	x = np.sin(TAU * f * t) + 0.55 * np.sin(TAU * f * 1.502 * t + 1.0) * np.exp(-t / (tau * 0.6))
 	x += 0.25 * np.sin(TAU * f * 2.73 * t) * np.exp(-t / (tau * 0.25))
 	return x * env_exp(n, tau, a=0.0008)
-
-
-def s_purchase():
-	rng = np.random.default_rng(180)
-	n = ns(1.0)
-	out = np.zeros(n)
-	for k in range(4):  # register rattle
-		place(out, t_click(rng, 2400 + 300 * k, 1.5, 0.003), 0.02 * k, 0.25)
-	place(out, t_thump(180, 70, 0.03), 0.0, 0.4)
-	place(out, coin(hz("B5"), ns(0.5), 0.08), 0.08, 0.5)
-	place(out, coin(hz("E6"), ns(0.9), 0.3), 0.17, 0.6)
-	place(out, chime(hz("E7") / 2, 0.6, 0.25, 0.6), 0.17, 0.12)
-	out += sparkle(n, rng, 10, 0.18, 0.6, 3000, 6800, 0.12)
-	return finish(out, rev=0.14, rt=0.5, loud=-12.5)
 
 
 def s_unlock():
@@ -1259,6 +1257,610 @@ def s_go():
 	return finish(out, rev=0.14, rt=0.5, loud=-12)
 
 
+# ------------------------------------------------------------------------------------ v1.2 kit helpers
+
+def riser(dur, rng, f0=300.0, f1=4200.0, tone=0.35, curve=1.6, q=1.4):
+	"""Band-passed noise sweep + filtered detuned saw sweep, squared fade-in: tension builder."""
+	n = ns(dur)
+	fc = glide(f0, f1, n, curve)
+	x = bpf(noise(n, rng), fc, q) * 0.6
+	if tone:
+		fs = glide(f0 * 0.5, f1 * 0.25, n, curve)
+		sw = wt("saw", fs, n, 3200) + wt("saw", fs * 1.008, n, 3200, 0.37)
+		x += lpf(sw * 0.5, fc * 0.8, 1.2) * tone
+	return x * np.linspace(0.0, 1.0, n) ** 2
+
+
+def shatter(n, rng, count=18, t1=0.22, fmin=2000.0, fmax=6200.0, amp=0.3):
+	"""Glass shards: inharmonic 3-partial pings scattered (denser at the start), partials kept < 9 kHz."""
+	out = np.zeros(n)
+	for _ in range(count):
+		at = t1 * rng.random() ** 2
+		f = rng.uniform(fmin, fmax)
+		k = ns(rng.uniform(0.04, 0.12))
+		tt = tv(k)
+		g = np.sin(TAU * f * tt)
+		for mult, a in ((1.73, 0.5), (2.41, 0.28)):
+			if f * mult < 9000:
+				g += a * np.sin(TAU * f * mult * tt + rng.uniform(0, 6))
+		g *= np.exp(-tt / rng.uniform(0.01, 0.035)) * np.clip(tt / 0.0004, 0, 1)
+		place(out, g, at, amp * rng.uniform(0.3, 1.0))
+	return out
+
+
+def choir(freqs, dur, vowel="ah", rng=None, a=0.12, r=0.5, gate=None, vib=0.006):
+	"""'Aah' pad: detuned saw stack (3 per note) through the vowel's three formants, light vibrato."""
+	rng = rng or np.random.default_rng(5)
+	n = ns(dur)
+	t = tv(n)
+	src = np.zeros(n)
+	for f in freqs:
+		for c in (-9.0, 0.0, 8.0):
+			fr = f * 2 ** (c / 1200.0) * (1 + vib * np.sin(TAU * rng.uniform(4.6, 5.6) * t + rng.uniform(0, 6)))
+			src += wt("saw", fr, n, 5000, rng.random())
+	src = src / math.sqrt(3 * len(freqs)) + 0.05 * noise(n, rng)
+	F = VOWELS[vowel]
+	y = bpf(src, F[0], 4.0) + 0.7 * bpf(src, F[1], 6.0) + 0.25 * bpf(src, F[2], 8.0)
+	return y * env_adsr(n, a, 0.5, 0.85, r, gate if gate is not None else dur - r * 2)
+
+
+def sub_drop(f0, f1, dur, tau=None):
+	n = ns(dur)
+	x = osc(glide(f0, f1, n, 0.7), n)
+	return rounded(x * env_exp(n, tau or dur * 0.35, a=0.003), 1.6)
+
+
+def clang(f, n, rng, tau=0.12):
+	"""Metallic hit: inharmonic partials (bar/plate ratios) + a noise strike."""
+	t = tv(n)
+	x = np.zeros(n)
+	for mult, a, tm in ((1.0, 1.0, 1.0), (2.76, 0.6, 0.55), (5.4, 0.3, 0.3), (8.93, 0.15, 0.15)):
+		if f * mult < 8500:
+			x += a * np.sin(TAU * f * mult * t + rng.uniform(0, 6)) * np.exp(-t / (tau * tm))
+	x += bpf(noise(n, rng), f * 3, 1.5) * np.exp(-t / 0.006) * 0.6
+	return x * np.clip(t / 0.0004, 0, 1)
+
+
+def fanfare_hit(out, rng, at, notes, gate, gain=0.55, drums=True, bright=1.15):
+	"""Chord stab + octave chime + kick/snare punch at `at` (shared by the jingles)."""
+	place(out, stab([hz(x) for x in notes], gate + 0.45, gate, bright), at, gain)
+	if drums:
+		place(out, t_thump(150, 50, 0.07, 0.01), at, 0.75)
+		sn = ns(0.2)
+		place(out, lpf(hpf(noise(sn, rng), 1500), 7000) * env_exp(sn, 0.06, a=0.0008), at, 0.22)
+		place(out, t_click(rng, 2400, 0.9, 0.002), at, 0.25)
+
+
+def drum_roll(dur, rng, rate0=14.0, rate1=26.0):
+	n = ns(dur)
+	out = np.zeros(n)
+	at = 0.0
+	while at < dur - 0.03:
+		x = at / dur
+		k = ns(0.09)
+		hit = lpf(hpf(noise(k, rng), 1400), 6500) * env_exp(k, 0.035, a=0.0006)
+		hit += 0.4 * osc(200 * (1 + 0.2 * np.exp(-tv(k) / 0.01)), k) * env_exp(k, 0.03)
+		place(out, hit, at, 0.25 + 0.75 * x ** 1.5)
+		at += 1.0 / (rate0 + (rate1 - rate0) * x)
+	return out
+
+
+# ------------------------------------------------------------------------------------ v1.2 power-ups
+
+def s_powerup_spawn():
+	"""A power-up bubble appears: soft rising bloop, airy swirl, quick G-C-E bell sparkle (quiet, inviting)."""
+	rng = np.random.default_rng(800)
+	n = ns(0.75)
+	out = np.zeros(n)
+	place(out, bubble(240, 0.12, 3.2, 0.04), 0.0, 0.8)
+	place(out, t_click(rng, 2400, 1.0, 0.0015), 0.0, 0.2)
+	wn = ns(0.35)
+	place(out, whoosh_noise(wn, rng, 700, 3200, None, 2.0, 0.8, 1.4), 0.0, 0.18)
+	for i, nm in enumerate(("G5", "C6", "E6")):
+		place(out, chime(hz(nm), 0.5, 0.16, 0.7), 0.09 + 0.045 * i, 0.3)
+	out += sparkle(n, rng, 6, 0.12, 0.4, 3000, 6000, 0.08)
+	return finish(out, rev=0.14, rt=0.5, drive=1.1, loud=-15.5)
+
+
+def s_powerup_pickup(v):
+	"""Grab a power-up: juicy pop + rising power sweep + fast bright arpeggio (3 voicings, all C major)."""
+	rng = np.random.default_rng(810 + v)
+	n = ns(0.8)
+	out = np.zeros(n)
+	place(out, bubble(rng.uniform(380, 460), 0.05, 2.8, 0.018), 0.0, 0.9)
+	place(out, t_click(rng, 3000, 1.0, 0.0012), 0.0, 0.35)
+	place(out, t_thump(190, 90, 0.04, 0.008, knock=0.5), 0.0, 0.45)
+	sw = ns(0.28)
+	place(out, rounded(osc(glide(220, 900, sw, 0.7), sw), 1.6) * env_hump(sw, 0.3, 1.2), 0.0, 0.22)
+	place(out, whoosh_noise(sw, rng, 900, 4200, None, 1.6, 0.85, 1.3), 0.0, 0.2)
+	arps = [("C6", "E6", "G6", "C7"), ("C6", "G6", "C7", "E7"), ("E6", "G6", "C7", "G7")][v % 3]
+	for i, nm in enumerate(arps):
+		place(out, pluck_pop(hz(nm), 0.35, 0.09 + 0.03 * i, 1.4), 0.03 + 0.04 * i, 0.32 + 0.04 * i)
+	place(out, chime(hz(arps[-1]), 0.6, 0.25, 0.8), 0.15, 0.18)
+	out += sparkle(n, rng, 9, 0.12, 0.5, 3000, 6500, 0.1)
+	return finish(out, rev=0.14, rt=0.5, drive=1.25, loud=-13)
+
+
+def s_powerup_end():
+	"""Power-up runs out: soft deflating two-note fall (G5 -> C5) with a gentle wobble."""
+	rng = np.random.default_rng(830)
+	n = ns(0.7)
+	out = np.zeros(n)
+	for at, a, b in ((0.0, "G5", "E5"), (0.14, "D5", "C5")):
+		k = ns(0.35)
+		f = glide(hz(a), hz(b), k, 0.5)
+		x = (0.55 * wt("tri", f, k, 3000) + 0.45 * osc(f, k)) * env_adsr(k, 0.006, 0.12, 0.5, 0.08, 0.16)
+		place(out, x, at, 0.45)
+		place(out, mallet(hz(b), ns(0.4), 0.6, 0.18), at, 0.3)
+	gn = ns(0.4)
+	place(out, goo(gn, glide(240, 120, gn, 0.7), "oh", "oo", rng, breath=0.35) * env_hump(gn, 0.25, 1.2), 0.1, 0.3)
+	return finish(out, rev=0.12, rt=0.45, drive=1.2, loud=-15)
+
+
+def s_shield_up():
+	"""Shield bubble forms: resonant rising sweep, warm two-note hum with shimmer, glassy 'ting' when sealed."""
+	rng = np.random.default_rng(840)
+	n = ns(0.95)
+	t = tv(n)
+	out = np.zeros(n)
+	sw = ns(0.4)
+	place(out, bpf(noise(sw, rng), glide(350, 3000, sw, 1.2), 4.0) * env_hump(sw, 0.85, 1.2), 0.0, 0.35)
+	hum = (osc(hz("C5") * 1.003, n) + osc(hz("G5") * 0.997, n, 0.4) * 0.7 + 0.25 * osc(hz("C6"), n, 0.2))
+	hum *= (1 + 0.25 * np.sin(TAU * 11 * t)) * env_adsr(n, 0.25, 0.3, 0.6, 0.25, 0.55)
+	out += hum * 0.22
+	place(out, bubble(300, 0.12, 2.6, 0.05), 0.3, 0.5)
+	place(out, chime(hz("E6"), 0.6, 0.25, 1.0), 0.36, 0.35)
+	place(out, chime(hz("B6"), 0.5, 0.18, 0.7), 0.4, 0.15)
+	out += sparkle(n, rng, 8, 0.35, 0.7, 3000, 6000, 0.08)
+	return finish(out, rev=0.18, rt=0.6, drive=1.1, loud=-14)
+
+
+def s_shield_break():
+	"""Shield absorbs a hit: bubble 'pop' + glass shards + a padded thump (you are safe, but it is gone)."""
+	rng = np.random.default_rng(850)
+	n = ns(0.8)
+	out = np.zeros(n)
+	place(out, t_click(rng, 2600, 0.8, 0.003), 0.0, 0.7)
+	place(out, t_thump(170, 60, 0.06, 0.01), 0.0, 0.75)
+	place(out, bubble(500, 0.04, 2.0, 0.012), 0.0, 0.6)
+	nb = ns(0.25)
+	place(out, lpf(noise(nb, rng), glide(6000, 900, nb, 0.5), 0.8) * env_exp(nb, 0.04, a=0.0005), 0.0, 0.5)
+	out += shatter(n, rng, 20, 0.25, 1900, 6000, 0.26)
+	place(out, clang(hz("E6"), ns(0.5), rng, 0.12), 0.004, 0.2)
+	return finish(out, rev=0.16, rt=0.5, drive=1.4, loud=-13)
+
+
+def s_magnet_on():
+	"""Magnet power: electric 'vwom-vwom' hum swelling up + a bright metallic ping."""
+	rng = np.random.default_rng(860)
+	n = ns(0.9)
+	t = tv(n)
+	f = glide(110, 165, n, 0.8) * (1 + 0.02 * np.sin(TAU * 9 * t))
+	buzz = wt("saw", f, n, 2500) * 0.5 + wt("square", f * 2.005, n, 2000, 0.3) * 0.3
+	buzz = lpf(buzz, glide(400, 2600, n, 0.6) * (1 + 0.5 * np.sin(TAU * 7.5 * t)), 2.5)
+	out = rounded(buzz * 1.5, 1.8) * env_adsr(n, 0.05, 0.3, 0.6, 0.2, 0.6) * 0.6
+	place(out, t_click(rng, 2800, 1.2, 0.0015), 0.0, 0.35)
+	place(out, clang(hz("A5"), ns(0.6), rng, 0.2), 0.02, 0.25)
+	place(out, chime(hz("E6"), 0.5, 0.2, 0.8), 0.05, 0.2)
+	out += sparkle(n, rng, 6, 0.1, 0.6, 2800, 5200, 0.06)
+	return finish(out, rev=0.1, rt=0.45, drive=1.3, loud=-14.5)
+
+
+def s_giant_on():
+	"""Grow giant: low 'whooomp' growth glide + heavy stomp + a low power chord."""
+	rng = np.random.default_rng(870)
+	n = ns(1.1)
+	t = tv(n)
+	out = np.zeros(n)
+	gn = ns(0.45)
+	grow = goo(gn, glide(90, 200, gn, 0.8), "oo", "ah", rng, breath=0.3, fshift=0.8) * env_hump(gn, 0.85, 1.2)
+	place(out, grow, 0.0, 0.55)
+	place(out, rounded(osc(glide(55, 110, gn, 0.8), gn), 2.0) * env_hump(gn, 0.85, 1.4), 0.0, 0.4)
+	hit = 0.42
+	place(out, t_thump(140, 40, 0.16, 0.016), hit, 1.0)
+	place(out, t_crunch(rng, 0.035, 3800, 3000), hit, 0.35)
+	place(out, stab([hz(x) for x in ("C3", "G3", "C4", "E4")], 0.6, 0.25, 0.9), hit, 0.4)
+	place(out, t_smack(rng, 900, 0.02), hit, 0.4)
+	return finish(out, rev=0.14, rt=0.5, drive=1.6, loud=-13)
+
+
+def s_ghost_on():
+	"""Ghost mode: airy breathy 'wooo' with vibrato, a reverse-swelling shimmer, slightly eerie fifths."""
+	rng = np.random.default_rng(880)
+	n = ns(1.0)
+	t = tv(n)
+	f = hz("G4") * (1 + 0.03 * np.sin(TAU * 5.5 * t)) * glide(0.85, 1.0, n, 0.4)
+	woo = goo(n, f, "oo", "oh", rng, breath=0.9, shape=0.8, q=(8, 10, 12)) * env_adsr(n, 0.15, 0.4, 0.6, 0.3, 0.6)
+	out = woo * 0.55
+	out += choir([hz("D5"), hz("A5")], 1.0, "oo", rng, a=0.3, r=0.35, gate=0.55, vib=0.012) * 0.35
+	sw = air(n, rng, 2600, 1.0, 0.6, 0.35) * 0.35
+	out += sw
+	out += sparkle(n, rng, 6, 0.1, 0.6, 2400, 4800, 0.06)
+	return finish(out, rev=0.3, rt=0.8, drive=1.1, loud=-15, fo=0.15)
+
+
+def s_slowtime_on():
+	"""Slow time: chord drops into a tape-stop, ticking clock slows, low whoosh underneath."""
+	rng = np.random.default_rng(890)
+	n = ns(1.2)
+	t = tv(n)
+	out = np.zeros(n)
+	sl = glide(1.0, 0.5, n, 0.6)
+	ch = np.zeros(n)
+	for i, nm in enumerate(("C5", "E5", "G5", "C6")):
+		ch += wt("tri", hz(nm) * sl, n, 3500, 0.2 * i) * (0.7 if i < 3 else 0.4)
+	ch = lpf(ch, glide(4000, 700, n, 0.7), 0.9) * env_adsr(n, 0.004, 0.5, 0.6, 0.25, 0.8)
+	out += ch * 0.35
+	at = 0.0
+	gap = 0.07
+	while at < 0.95:
+		k = ns(0.05)
+		place(out, osc(2200 * (1 + 0.2 * np.exp(-tv(k) / 0.003)), k) * env_exp(k, 0.008, a=0.0003), at, 0.22)
+		place(out, t_click(rng, 3000, 1.5, 0.001), at, 0.15)
+		at += gap
+		gap *= 1.32
+	place(out, whoosh_noise(n, rng, 2500, 400, None, 1.0, 0.15, 1.0), 0.0, 0.35)
+	place(out, sub_drop(120, 50, 0.6), 0.0, 0.35)
+	return finish(out, rev=0.2, rt=0.7, drive=1.2, loud=-14, fo=0.12, max_len=1.25)
+
+
+# ----------------------------------------------------------------------------------- v1.2 adventure
+
+def s_star(level, v):
+	"""Results star lands: soft thunk + chime, rising per star (E6 / G6 / C7); the 3rd adds a sparkle shower and
+	a chord bloom. Variants keep the pitches (the trio must stay a clean rising sequence) and vary the sparkle."""
+	rng = np.random.default_rng(900 + 10 * level + v)
+	n = ns(0.85 if level < 3 else 1.1)
+	out = np.zeros(n)
+	note = ("E6", "G6", "C7")[level - 1]
+	low = ("C5", "E5", "G5")[level - 1]
+	place(out, t_thump(200, 80, 0.04, 0.008, knock=0.6), 0.0, 0.55)
+	place(out, t_click(rng, 3200, 1.1, 0.0012), 0.0, 0.3)
+	place(out, bubble(rng.uniform(420, 520), 0.04, 2.6, 0.014), 0.0, 0.45)
+	place(out, mallet(hz(low), ns(0.6), 0.8, 0.28), 0.005, 0.38)
+	place(out, chime(hz(note), 0.8, 0.32 + 0.06 * level, 1.0), 0.01, 0.5)
+	place(out, chime(hz(note) * 1.5, 0.6, 0.2, 0.6), 0.05 + 0.01 * v, 0.14)
+	out += sparkle(n, rng, 6 + 4 * level, 0.04, 0.5 + 0.1 * level, 3000, 6800, 0.08 + 0.02 * level)
+	if level == 3:
+		place(out, swell_pad([hz(x) for x in ("C5", "E5", "G5")], 0.9, 0.15, 900, 3400, rng=rng), 0.02, 0.3)
+		for i, nm in enumerate(("E6", "G6", "C7")):
+			place(out, chime(hz(nm), 0.7, 0.3), 0.08 + 0.05 * i, 0.16)
+	return finish(out, rev=0.16, rt=0.6, drive=1.15, loud=-13.5 if level < 3 else -12.5, max_len=1.15)
+
+
+def s_checkpoint():
+	"""Checkpoint flag: whip-whoosh + bright 'ding-ding' (C6 -> G6) over a warm chord stab."""
+	rng = np.random.default_rng(940)
+	n = ns(1.05)
+	out = np.zeros(n)
+	wn = ns(0.22)
+	place(out, whoosh_noise(wn, rng, 900, 4200, 1600, 1.6, 0.6, 1.2), 0.0, 0.35)
+	place(out, t_click(rng, 2600, 0.9, 0.003), 0.15, 0.4)
+	place(out, t_thump(170, 70, 0.04, 0.008), 0.15, 0.5)
+	place(out, stab([hz(x) for x in ("C5", "E5", "G5")], 0.6, 0.22, 1.1), 0.16, 0.35)
+	place(out, chime(hz("C6"), 0.6, 0.2), 0.16, 0.45)
+	place(out, chime(hz("G6"), 0.8, 0.35), 0.28, 0.45)
+	out += sparkle(n, rng, 10, 0.2, 0.7, 3000, 6500, 0.1)
+	return finish(out, rev=0.16, rt=0.55, loud=-13.5)
+
+
+def s_finish():
+	"""Finish line: confetti popper burst + crackle + bright major stab and bell flourish."""
+	rng = np.random.default_rng(950)
+	n = ns(1.5)
+	out = np.zeros(n)
+	pn = ns(0.12)
+	place(out, lpf(noise(pn, rng), 3800, 0.8) * env_exp(pn, 0.02, a=0.0005), 0.0, 0.7)
+	place(out, t_thump(160, 55, 0.08, 0.01), 0.0, 0.8)
+	place(out, t_click(rng, 2000, 0.8, 0.003), 0.0, 0.5)
+	for _ in range(26):  # confetti crackle
+		k = ns(0.012)
+		place(out, bpf(noise(k, rng), rng.uniform(2500, 5000), 2.5) * env_exp(k, 0.002), rng.uniform(0.03, 0.6), rng.uniform(0.05, 0.16))
+	place(out, stab([hz(x) for x in ("C4", "G4", "C5", "E5", "G5")], 1.0, 0.4, 1.2), 0.02, 0.5)
+	for i, nm in enumerate(("G5", "C6", "E6", "G6", "C7")):
+		place(out, chime(hz(nm), 0.8, 0.35), 0.05 + 0.045 * i, 0.26)
+	out += sparkle(n, rng, 18, 0.08, 1.0, 2800, 6800, 0.12)
+	return finish(out, rev=0.2, rt=0.8, loud=-12, fo=0.2, max_len=1.5)
+
+
+def s_boss_roar():
+	"""Boss roar: big, low, wet gurgling growl with sub weight and a slow pitch arc (scary-cute, not gory)."""
+	rng = np.random.default_rng(960)
+	n = ns(1.7)
+	t = tv(n)
+	f0 = np.concatenate([glide(52, 78, ns(0.4), 0.5), glide(78, 46, n - ns(0.4), 1.1)])
+	f0 = f0 * (1 + 0.04 * np.sin(TAU * 5.5 * t) + 0.03 * svf(rng.standard_normal(n), 18.0, 0.7))
+	r1 = goo(n, f0, "ah", "oh", rng, breath=0.9, shape=0.6, fshift=0.75)
+	r2 = goo(n, f0 * 1.5, "oh", "uh", rng, breath=0.7, shape=1.2, fshift=0.8)
+	growl = 1.0 + 0.7 * np.maximum(0, np.sin(TAU * phase(26 + 8 * svf(rng.standard_normal(n), 4.0, 0.7), n))) ** 3
+	roar = rounded((r1 * 0.7 + r2 * 0.4) * growl / 1.6, 3.2)
+	env = env_adsr(n, 0.07, 0.6, 0.75, 0.4, 1.15)
+	out = roar * env
+	out += rounded(osc(f0, n) * 1.5, 1.5) * env * 0.4
+	place(out, t_thump(110, 38, 0.2, 0.02), 0.0, 0.6)
+	out += bubbles(n, rng, 14, 0.2, 1.3, 110, 320, 0.25, 0.06, 0.12)
+	return finish(out, rev=0.22, rt=0.9, drive=1.6, loud=-12, fo=0.25, max_len=1.75)
+
+
+def s_boss_hit(v):
+	"""Damage the boss: heavy wet impact + metallic armour clang + grunt (3 takes)."""
+	rng = np.random.default_rng(970 + v)
+	n = ns(0.6)
+	out = np.zeros(n)
+	place(out, t_click(rng, rng.uniform(1800, 2400), 0.8, 0.004), 0.0, 0.8)
+	place(out, t_crunch(rng, 0.03, rng.uniform(3600, 5200), 3800), 0.0, 0.5)
+	place(out, t_thump(rng.uniform(130, 160), 52, 0.1, 0.014), 0.0, 0.85)
+	place(out, clang([hz("D5"), hz("F5"), hz("C5")][v % 3], ns(0.45), rng, 0.11), 0.002, 0.3)
+	gn = ns(0.3)
+	grunt = goo(gn, glide(rng.uniform(150, 175), 85, gn, 0.6), "ah", "uh", rng, breath=0.6, fshift=0.8) * env_exp(gn, 0.07, a=0.005)
+	place(out, grunt, 0.02, 0.5)
+	nb = ns(0.3)
+	place(out, lpf(noise(nb, rng), glide(3000, 300, nb, 0.5), 1.0) * env_exp(nb, 0.05, a=0.001), 0.0, 0.35)
+	return finish(out, rev=0.12, rt=0.4, drive=2.0, loud=-12.5)
+
+
+def s_boss_attack():
+	"""Boss telegraph: dark wind-up (rising filtered growl + riser) then a heavy downward 'whoomp'."""
+	rng = np.random.default_rng(980)
+	n = ns(0.95)
+	out = np.zeros(n)
+	wu = 0.5
+	place(out, riser(wu, rng, 200, 2600, 0.5, 1.4), 0.0, 0.5)
+	gn = ns(wu)
+	place(out, goo(gn, glide(60, 120, gn, 1.0), "oo", "ah", rng, breath=0.5, fshift=0.75) * np.linspace(0.2, 1, gn) ** 2, 0.0, 0.4)
+	place(out, sub_drop(130, 40, 0.4), wu, 0.8)
+	place(out, whoosh_noise(ns(0.4), rng, 3200, 500, None, 1.0, 0.1, 1.0), wu, 0.5)
+	place(out, t_click(rng, 1800, 0.8, 0.003), wu, 0.4)
+	return finish(out, rev=0.12, rt=0.5, drive=1.6, loud=-13)
+
+
+def s_boss_defeat():
+	"""Boss defeated: goo explosion (burst + sub drop + bubble storm), a falling wail, then a bright victory bloom."""
+	rng = np.random.default_rng(990)
+	n = ns(2.6)
+	t = tv(n)
+	out = np.zeros(n)
+	place(out, t_thump(140, 32, 0.3, 0.02), 0.0, 1.0)
+	place(out, t_crunch(rng, 0.06, 4200, 3200), 0.0, 0.5)
+	bn = ns(1.0)
+	place(out, lpf(noise(bn, rng), glide(5000, 200, bn, 0.5), 0.9) * env_exp(bn, 0.18, a=0.002), 0.0, 0.6)
+	place(out, sub_drop(90, 30, 1.0, 0.3), 0.0, 0.6)
+	out += bubbles(n, rng, 24, 0.03, 1.0, 180, 800, 0.22, 0.04, 0.1)
+	wn = ns(1.0)
+	wail = goo(wn, glide(240, 70, wn, 1.2) * (1 + 0.05 * np.sin(TAU * 7 * tv(wn))), "oh", "oo", rng, breath=0.4, fshift=0.85)
+	place(out, wail * env_adsr(wn, 0.05, 0.4, 0.6, 0.3, 0.7), 0.12, 0.35)
+	vb = 1.15
+	place(out, stab([hz(x) for x in ("C4", "G4", "C5", "E5", "G5")], 1.4, 0.8, 1.15), vb, 0.45)
+	for i, nm in enumerate(("C6", "E6", "G6", "C7")):
+		place(out, chime(hz(nm), 1.0, 0.45), vb + 0.06 * i, 0.22)
+	cn = ns(1.3)
+	place(out, lpf(hpf(noise(cn, rng), 4500), 7800) * env_exp(cn, 0.45, a=0.002), vb, 0.1)
+	out += sparkle(n, rng, 22, vb, vb + 1.2, 2800, 6800, 0.12)
+	return finish(out, rev=0.22, rt=1.0, drive=1.6, loud=-11.5, fo=0.3, max_len=2.6)
+
+
+# ------------------------------------------------------------------------------------- v1.2 meta / UI
+
+def s_chest_open():
+	"""Chest opens: woody creak, latch clack, lid thump, then a rising magical glow."""
+	rng = np.random.default_rng(1000)
+	n = ns(1.25)
+	t = tv(n)
+	out = np.zeros(n)
+	place(out, t_click(rng, 1800, 1.2, 0.004), 0.0, 0.55)
+	place(out, clang(hz("A4"), ns(0.15), rng, 0.03), 0.0, 0.2)
+	place(out, t_click(rng, 2200, 1.4, 0.003), 0.06, 0.45)
+	cn = ns(0.45)
+	jit = 1.0 + 0.35 * svf(rng.standard_normal(cn), 30.0, 0.7)
+	creak = goo(cn, glide(85, 140, cn, 0.8) * jit, "oh", "ah", rng, breath=0.1, q=(9, 11, 12), fshift=0.9)
+	slip = 1.0 + 0.5 * np.maximum(0, np.sin(TAU * phase(glide(18, 30, cn), cn))) ** 3
+	place(out, creak * slip * env_hump(cn, 0.5, 1.0), 0.1, 0.45)
+	place(out, t_thump(150, 60, 0.06, 0.01), 0.52, 0.65)
+	place(out, t_smack(rng, 1200, 0.012), 0.52, 0.3)
+	place(out, swell_pad([hz(x) for x in ("C5", "G5", "E6")], 0.75, 0.75, 700, 3600, rng=rng), 0.5, 0.35)
+	out += sparkle(n, rng, 12, 0.55, 1.15, 3000, 6500, 0.1)
+	return finish(out, rev=0.16, rt=0.55, drive=1.3, loud=-13.5, fo=0.1, max_len=1.25)
+
+
+def s_chest_reveal():
+	"""Item revealed from a chest: whoosh up into a big bright major hit with bells and a sparkle shower."""
+	rng = np.random.default_rng(1010)
+	n = ns(1.55)
+	out = np.zeros(n)
+	wn = ns(0.3)
+	place(out, whoosh_noise(wn, rng, 500, 4200, None, 1.1, 0.9, 1.4), 0.0, 0.35)
+	h = 0.24
+	place(out, t_thump(150, 45, 0.12, 0.014), h, 0.85)
+	place(out, stab([hz(x) for x in ("C4", "G4", "C5", "E5", "G5", "D6")], 1.1, 0.5, 1.2), h, 0.5)
+	for i, nm in enumerate(("C6", "E6", "G6", "C7", "E7")):
+		place(out, chime(hz(nm), 0.9, 0.4), h + 0.04 * i, 0.24)
+	place(out, bubble(300, 0.07, 3.0, 0.025), h, 0.5)
+	cn = ns(1.1)
+	place(out, lpf(hpf(noise(cn, rng), 4500), 7800) * env_exp(cn, 0.4, a=0.002), h, 0.1)
+	out += sparkle(n, rng, 24, h, h + 1.1, 2800, 6800, 0.13)
+	return finish(out, rev=0.22, rt=0.8, loud=-12, fo=0.25, max_len=1.55)
+
+
+def s_pass_tier():
+	"""Goo Pass tier up: meter 'zip' climbing, then a ding-DING and a lifted IV -> I stab."""
+	rng = np.random.default_rng(1020)
+	n = ns(1.3)
+	t = tv(n)
+	out = np.zeros(n)
+	zn = ns(0.3)
+	zf = glide(400, 1600, zn, 0.9)
+	zip_ = (wt("pulse", zf, zn, 3500) * 0.4 + osc(zf, zn) * 0.4) * env_adsr(zn, 0.01, 0.2, 0.7, 0.03, 0.27)
+	zip_ *= 1 + 0.4 * np.sign(np.sin(TAU * 32 * tv(zn)))
+	place(out, zip_ * 0.6, 0.0, 0.35)
+	place(out, stab([hz(x) for x in ("F4", "A4", "C5")], 0.25, 0.08, 1.1), 0.3, 0.35)
+	place(out, stab([hz(x) for x in ("C4", "G4", "C5", "E5")], 0.9, 0.35, 1.15), 0.42, 0.45)
+	place(out, t_thump(150, 55, 0.06, 0.01), 0.42, 0.6)
+	place(out, chime(hz("G6"), 0.4, 0.15), 0.3, 0.3)
+	place(out, chime(hz("C7"), 0.8, 0.38), 0.42, 0.4)
+	out += sparkle(n, rng, 14, 0.42, 1.0, 3000, 6800, 0.11)
+	return finish(out, rev=0.18, rt=0.6, loud=-12.5, fo=0.15)
+
+
+def s_item_unlock():
+	"""New cosmetic unlocked: soft magic swell into a C-maj7 bell bloom with a bubbly pop (warm, not brassy)."""
+	rng = np.random.default_rng(1030)
+	n = ns(1.5)
+	out = np.zeros(n)
+	place(out, swell_pad([hz(x) for x in ("C4", "G4", "E5")], 0.5, 0.9, 400, 3000, rng=rng), 0.0, 0.4)
+	place(out, riser(0.35, rng, 800, 5000, 0.0, 1.5, 2.0), 0.0, 0.2)
+	h = 0.34
+	place(out, bubble(280, 0.08, 3.0, 0.03), h, 0.7)
+	place(out, t_click(rng, 2800, 1.0, 0.0015), h, 0.35)
+	place(out, t_thump(170, 70, 0.05, 0.01), h, 0.5)
+	for i, nm in enumerate(("C5", "E5", "G5", "B5", "E6", "G6")):
+		place(out, i_bell(hz(nm), 0.5, 0.8, rng, ratio=2.0, index=1.2, tau=0.55, oct_amt=0.1), h + 0.035 * i, 0.22)
+	place(out, swell_pad([hz(x) for x in ("C5", "E5", "G5", "B5")], 1.0, 0.2, 1200, 3000, rng=rng), h, 0.3)
+	out += sparkle(n, rng, 20, h, h + 1.0, 2800, 6800, 0.12)
+	return finish(out, rev=0.22, rt=0.8, loud=-12.5, fo=0.2, max_len=1.5)
+
+
+def s_coin_fly(v):
+	"""One coin flying into the counter: tiny bright ping (3 pitches so a stream sparkles instead of buzzing)."""
+	rng = np.random.default_rng(1040 + v)
+	n = ns(0.32)
+	out = np.zeros(n)
+	f = hz(("E6", "G6", "C7")[v % 3])
+	place(out, coin(f, ns(0.3), 0.07), 0.0, 0.7)
+	place(out, t_click(rng, 3800, 1.5, 0.0008), 0.0, 0.25)
+	place(out, chime(f * 2, 0.2, 0.04, 0.5), 0.0, 0.08)
+	return finish(out, rev=0.06, rt=0.3, drive=1.1, loud=-15, fo=0.03)
+
+
+def s_map_step(v):
+	"""Blob token hops along the map path: soft jelly 'plip' + small woody tap (3 takes)."""
+	rng = np.random.default_rng(1050 + v)
+	n = ns(0.24)
+	out = np.zeros(n)
+	place(out, bubble(rng.uniform(300, 420) * (1.0, 1.12, 0.92)[v % 3], 0.05, 2.0, 0.018), 0.0, 0.8)
+	place(out, t_smack(rng, rng.uniform(1100, 1500), 0.006), 0.0, 0.4)
+	place(out, d_wood(0.8, rng, f=(820, 900, 760)[v % 3]), 0.0, 0.35)
+	gn = ns(0.1)
+	place(out, goo(gn, glide(220, 150, gn, 0.5), "oo", "uh", rng, breath=0.3) * env_exp(gn, 0.025, a=0.002), 0.0, 0.35)
+	return finish(out, rev=0.05, rt=0.25, drive=1.2, loud=-16)
+
+
+def s_ui_tab():
+	"""Tab switch: soft rounded tick with a little 'tock' body (between click and toggle in brightness)."""
+	rng = np.random.default_rng(1060)
+	n = ns(0.11)
+	out = np.zeros(n)
+	place(out, tick(1050, rng, 0.08, 0.014), 0.0, 0.9)
+	place(out, d_wood(0.7, rng, f=1400), 0.0, 0.35)
+	place(out, bubble(650, 0.03, 1.6, 0.01), 0.004, 0.25)
+	return finish(out, rev=0.0, drive=1.1, loud=-15)
+
+
+# ----------------------------------------------------------------------------------- v1.2 jingles
+
+def s_level_complete():
+	"""Level cleared: short drum pickup, I - IV - V - I brass-and-bell fanfare, held C chord with sparkle."""
+	rng = np.random.default_rng(1100)
+	n = ns(2.9)
+	out = np.zeros(n)
+	b = 0.13   # 8th notes at ~115 bpm
+	for i, at in enumerate((0.0, b * 0.5, b)):
+		place(out, t_thump(150, 55, 0.04, 0.008), at, 0.3 + 0.12 * i)
+	seq = [(0.26, ("C4", "E4", "G4", "C5"), 0.1), (0.26 + b, ("C4", "F4", "A4", "C5"), 0.1),
+		(0.26 + 2 * b, ("D4", "G4", "B4", "D5"), 0.18), (0.26 + 4 * b, ("C4", "G4", "C5", "E5", "G5"), 1.2)]
+	for k, (at, notes, gate) in enumerate(seq):
+		fanfare_hit(out, rng, at, notes, gate, 0.5 if k < 3 else 0.6)
+	mel = [("G5", 0.26), ("A5", 0.26 + b), ("B5", 0.26 + 2 * b), ("C6", 0.26 + 4 * b), ("E6", 0.26 + 5 * b), ("G6", 0.26 + 6 * b)]
+	for nm, at in mel:
+		place(out, chime(hz(nm), 0.9, 0.3), at, 0.3)
+		place(out, mallet(hz(nm), ns(0.5), 0.7, 0.25), at, 0.2)
+	h = 0.26 + 4 * b
+	cn = ns(1.6)
+	place(out, lpf(hpf(noise(cn, rng), 4500), 7800) * env_exp(cn, 0.55, a=0.002), h, 0.13)
+	place(out, t_thump(110, 40, 0.2, 0.02), h, 0.6)
+	out += sparkle(n, rng, 26, h, h + 1.6, 2800, 6800, 0.12)
+	return finish(out, rev=0.22, rt=1.0, loud=-12, fo=0.35, max_len=2.9)
+
+
+def s_level_fail():
+	"""Level failed: friendly 'wah-wah-wah-waaah' (goo voice + mallet), soft minor pad - sympathetic, not harsh."""
+	rng = np.random.default_rng(1110)
+	n = ns(2.3)
+	out = np.zeros(n)
+	seq = [("E5", 0.0, 0.2), ("D#5", 0.26, 0.2), ("D5", 0.52, 0.2), ("C#5", 0.78, 0.95)]
+	for nm, at, d in seq:
+		k = ns(d + 0.5)
+		tt = tv(k)
+		vib = 0.03 if d > 0.5 else 0.0
+		f = hz(nm) * (1 + vib * np.sin(TAU * 5.0 * tt) * np.clip((tt - 0.2) / 0.3, 0, 1)) * glide(1.0, 0.985 if d > 0.5 else 1.0, k)
+		mute = 0.5 + 0.5 * np.clip(tt / 0.08, 0, 1)
+		v = goo(k, f * 0.5, "oo", "ah", rng, breath=0.08, shape=0.4, q=(6, 8, 9)) * env_adsr(k, 0.02, 0.25, 0.75, 0.18, d) * mute
+		place(out, v, at, 0.45)
+		place(out, mallet(hz(nm), ns(0.8), 0.6, 0.3), at, 0.28)
+	pad = swell_pad([hz(x) for x in ("A3", "C4", "E4")], 1.4, 0.3, 400, 1500, rng=rng)
+	place(out, pad, 0.78, 0.35)
+	place(out, bubble(220, 0.1, 1.6, 0.04), 1.7, 0.2)
+	return finish(out, rev=0.2, rt=0.8, drive=1.2, loud=-13.5, fo=0.25, max_len=2.3)
+
+
+def s_world_complete():
+	"""World complete: snare roll riser, big hit with crash, triumphant C - F - G - C fanfare, choir and bells."""
+	rng = np.random.default_rng(1120)
+	n = ns(3.7)
+	out = np.zeros(n)
+	rl = 0.75
+	place(out, drum_roll(rl, rng), 0.0, 0.5)
+	place(out, riser(rl, rng, 300, 3600, 0.4, 1.5), 0.0, 0.3)
+	h = rl
+	place(out, t_thump(130, 36, 0.3, 0.02), h, 1.0)
+	cn = ns(2.2)
+	place(out, lpf(hpf(noise(cn, rng), 4200), 7800) * env_exp(cn, 0.8, a=0.002), h, 0.15)
+	b = 0.2
+	seq = [(h, ("C4", "G4", "C5", "E5"), 0.14), (h + b, ("C4", "F4", "A4", "C5"), 0.14),
+		(h + 2 * b, ("D4", "G4", "B4", "D5"), 0.3), (h + 4 * b, ("C4", "G4", "C5", "E5", "G5", "C6"), 1.5)]
+	for k, (at, notes, gate) in enumerate(seq):
+		fanfare_hit(out, rng, at, notes, gate, 0.45 if k < 3 else 0.55, drums=k > 0)
+	place(out, choir([hz(x) for x in ("C4", "G4", "E5")], 2.2, "ah", rng, a=0.2, r=0.6), h + 4 * b, 0.35)
+	mel = [("G5", h), ("A5", h + b), ("B5", h + 2 * b), ("C6", h + 4 * b), ("E6", h + 4.5 * b), ("G6", h + 5 * b), ("C7", h + 5.5 * b)]
+	for nm, at in mel:
+		place(out, chime(hz(nm), 1.0, 0.38), at, 0.28)
+	place(out, t_thump(110, 38, 0.25, 0.02), h + 4 * b, 0.7)
+	cn2 = ns(1.8)
+	place(out, lpf(hpf(noise(cn2, rng), 4200), 7800) * env_exp(cn2, 0.7, a=0.002), h + 4 * b, 0.13)
+	out += sparkle(n, rng, 40, h, h + 2.6, 2800, 6800, 0.12)
+	return finish(out, rev=0.24, rt=1.2, loud=-11.5, fo=0.45, max_len=3.7)
+
+
+# ------------------------------------------------------------------------------------ remakes (v1.2)
+
+def s_ui_back():
+	"""Back: two soft ticks falling (1100 -> 760 Hz) with a tiny descending pop - reads as 'out'."""
+	rng = np.random.default_rng(171)
+	n = ns(0.16)
+	out = np.zeros(n)
+	place(out, tick(1100, rng, 0.07, 0.012), 0.0, 0.85)
+	place(out, tick(760, rng, 0.08, 0.016), 0.05, 0.8)
+	pn = ns(0.06)
+	place(out, osc(glide(700, 420, pn, 0.6), pn) * env_exp(pn, 0.015, a=0.001), 0.05, 0.25)
+	return finish(out, rev=0.0, drive=1.1, loud=-15)
+
+
+def s_purchase():
+	"""Buy: coin cascade into a register 'ka-CHING' (two bright coins + bell) over a little major lift."""
+	rng = np.random.default_rng(180)
+	n = ns(1.05)
+	out = np.zeros(n)
+	for k in range(5):
+		place(out, coin(hz(("C6", "E6", "D6", "G6", "E6")[k]) * rng.uniform(0.995, 1.005), ns(0.2), 0.04), 0.03 * k, 0.18)
+	place(out, t_click(rng, 2400, 1.4, 0.003), 0.15, 0.4)
+	place(out, t_thump(180, 70, 0.03), 0.15, 0.45)
+	place(out, coin(hz("B5"), ns(0.5), 0.08), 0.16, 0.45)
+	place(out, coin(hz("E6"), ns(0.9), 0.3), 0.24, 0.55)
+	place(out, chime(hz("B6"), 0.7, 0.28, 0.7), 0.24, 0.16)
+	place(out, stab([hz(x) for x in ("E4", "G#4", "B4")], 0.5, 0.18, 1.0), 0.24, 0.22)
+	out += sparkle(n, rng, 12, 0.24, 0.75, 3000, 6800, 0.12)
+	return finish(out, rev=0.14, rt=0.5, loud=-12.5)
+
+
 # name -> builder. Variants are <name>_2, <name>_3 ... (AudioManager.VARIANTS must match).
 SFX_VARIANTS = {"squish": 4, "collect": 4, "bounce": 3, "hit": 3, "near_miss": 3, "wall": 3, "whoosh": 3,
 	"smash": 3, "dash": 2, "boing": 2}
@@ -1276,6 +1878,20 @@ _SFX_FN = {
 	"fever_start": s_fever_start, "fever_end": s_fever_end, "zone_change": s_zone_change,
 	"event_start": s_event_start, "chaser": s_chaser, "level_up": s_level_up, "capsule": s_capsule,
 }
+_SFX_FN.update({
+	# v1.2 additions
+	"powerup_spawn": s_powerup_spawn, "powerup_pickup": s_powerup_pickup, "powerup_end": s_powerup_end,
+	"shield_up": s_shield_up, "shield_break": s_shield_break, "magnet_on": s_magnet_on, "giant_on": s_giant_on,
+	"ghost_on": s_ghost_on, "slowtime_on": s_slowtime_on,
+	"star_1": lambda v=0: s_star(1, v), "star_2": lambda v=0: s_star(2, v), "star_3": lambda v=0: s_star(3, v),
+	"checkpoint": s_checkpoint, "finish": s_finish, "boss_roar": s_boss_roar, "boss_hit": s_boss_hit,
+	"boss_attack": s_boss_attack, "boss_defeat": s_boss_defeat, "chest_open": s_chest_open,
+	"chest_reveal": s_chest_reveal, "pass_tier": s_pass_tier, "item_unlock": s_item_unlock, "coin_fly": s_coin_fly,
+	"map_step": s_map_step, "ui_tab": s_ui_tab,
+	"level_complete": s_level_complete, "level_fail": s_level_fail, "world_complete": s_world_complete,
+})
+SFX_VARIANTS.update({"powerup_pickup": 3, "star_1": 3, "star_2": 3, "star_3": 3, "coin_fly": 3, "map_step": 3,
+	"boss_hit": 3})
 SFX = {}
 for _name, _fn in _SFX_FN.items():
 	_nv = SFX_VARIANTS.get(_name, 0)
@@ -1302,15 +1918,15 @@ def write_wav(path, x, channels=1, dither_seed=0):
 
 def build_sfx(names=None):
 	os.makedirs(SFX_DIR, exist_ok=True)
-	print("sfx  %-15s %6s %8s %9s %8s %6s" % ("name", "len", "peak", "loud40ms", "centroid", ">8k"))
+	print("sfx  %-17s %6s %8s %9s %8s %6s %6s" % ("name", "len", "peak", "wloud", "centroid", ">8k", "<100"))
 	for name, fn in SFX.items():
-		if names and name not in names and name.split("_")[0] not in names:
+		if names and name not in names and re.sub(r"_\d+$", "", name) not in names:
 			continue
 		x = fn()
 		write_wav(os.path.join(SFX_DIR, name + ".wav"), x)
-		loud, cen, hi = sfx_stats(x)
-		print("sfx  %-15s %5.2fs %6.2fdB %7.1fdB %7.0fHz %5.1f%%" % (
-			name, len(x) / SR, 20 * math.log10(np.max(np.abs(x))), loud, cen, hi * 100))
+		loud, cen, hi, lo = sfx_stats(x)
+		print("sfx  %-17s %5.2fs %6.2fdB %7.1fdB %7.0fHz %5.1f%% %5.1f%%" % (
+			name, len(x) / SR, 20 * math.log10(np.max(np.abs(x))), loud, cen, hi * 100, lo * 100))
 
 
 # ============================================================================================= music
@@ -1420,20 +2036,30 @@ def i_arp(f, dur, vel, rng, kind="saw", c_lo=700, c_hi=5200, tau=0.11, det=0.004
 	return np.stack([L * amp, R * amp]) * vel
 
 
+_SSAW = (-1.0, -0.62, -0.31, 0.0, 0.29, 0.6, 0.97)   # JP-style uneven supersaw detune spread
+
+
 def i_pad(f, dur, vel, rng, kind="saw", cut=1600, voices=4, cents=14, a=0.5, r=0.9, s=0.85):
+	"""Supersaw-style pad: `voices` (>= 5) unevenly detuned oscillators spread across the stereo field (constant
+	power), slow per-voice drift, centre voice + soft sub-octave for body. Band-limited at `cut`."""
 	n = ns(dur + r * 4)
+	t = tv(n)
+	nv = max(5, voices)
 	L = np.zeros(n)
 	R = np.zeros(n)
-	for v in range(voices):
-		c = cents * ((v / (voices - 1)) * 2 - 1) if voices > 1 else 0
-		sig = wt(kind, f * 2 ** (c / 1200.0), n, cut, rng.random())
-		if v % 2 == 0:
-			L += sig
-		else:
-			R += sig
+	for v in range(nv):
+		d = _SSAW[int(round(v * (len(_SSAW) - 1) / (nv - 1)))]
+		drift = 1 + 0.0009 * np.sin(TAU * rng.uniform(0.07, 0.23) * t + rng.uniform(0, 6))
+		sig = wt(kind, f * 2 ** (cents * d / 1200.0) * drift, n, cut, rng.random())
+		pan = d * 0.85
+		a_ = (pan + 1.0) * np.pi / 4.0
+		gain = 1.0 if abs(d) > 0.01 else 1.25
+		L += sig * math.cos(a_) * gain
+		R += sig * math.sin(a_) * gain
+	sub = osc(f * 0.5, n, rng.random()) * 0.35 if f > 110 else 0.0
 	env = env_adsr(n, a, 1.2, s, r, dur)
-	g = 1.0 / math.sqrt(voices)
-	return np.stack([L * env, R * env]) * vel * g * 1.4
+	g = 1.0 / math.sqrt(nv)
+	return np.stack([(L * g + sub) * env, (R * g + sub) * env]) * vel * 0.92
 
 
 def i_air(f, dur, vel, rng, a=0.9, r=1.4):
@@ -1482,21 +2108,34 @@ def i_bass_drive(f, dur, vel, rng):
 # ------------------------------------------------------------------------------------------- drums
 
 def d_kick(vel, rng, f0=155, f1=47, tau=0.28, click=0.3, punch=0.035, drive=1.6):
+	"""Layered kick: click (short band-passed noise + 'tick' partial) + saturated pitch-swept body (harmonics so
+	it reads on phone speakers) + clean sub tail (weight on headphones)."""
 	n = ns(tau * 3 + 0.05)
 	t = tv(n)
 	f = f1 + (f0 - f1) * np.exp(-t / punch)
-	x = osc(f, n) * env_exp(n, tau, a=0.0008)
-	x += svf(rng.standard_normal(n), 3000, 0.7) * np.exp(-t / 0.0025) * click
-	return rounded(x, drive) * vel
+	ph = TAU * phase(f, n)
+	sine = np.sin(ph)
+	body = rounded(sine * env_exp(n, tau * 0.55, a=0.0008), drive + 0.6)
+	sub = sine * env_exp(n, tau, a=0.0008)
+	x = 0.62 * body + 0.5 * sub
+	nz = svf(rng.standard_normal(n), 4200, 0.9, "bp") * np.exp(-t / 0.0018)
+	tk = np.sin(TAU * 1650 * t) * np.exp(-t / 0.004) * np.clip(t / 0.0004, 0, 1)
+	x += (0.8 * nz + 0.35 * tk) * click
+	x = svf(x, 25.0, 0.7, "hp")
+	return x / max(1e-9, np.max(np.abs(x))) * vel * 1.3
 
 
 def d_snare(vel, rng, tone=190, tau=0.13, bright=1.0):
+	"""Layered snare: stick crack (band-passed noise, 3 ms) + two-mode drum body + band-limited wire noise with
+	its own longer tail (kept under ~8 kHz so it is crisp, not fizzy)."""
 	n = ns(0.45)
 	t = tv(n)
-	body = (osc(tone * (1 + 0.3 * np.exp(-t / 0.01)), n) + 0.5 * osc(tone * 1.78, n)) * env_exp(n, 0.06, 0.001)
-	nz = svf(rng.standard_normal(n), 1800, 0.6, "hp")
-	nz = svf(nz, 7500 * bright, 0.6) * env_exp(n, tau, 0.0008)
-	return (body * 0.55 + nz * 0.9) * vel
+	body = (osc(tone * (1 + 0.3 * np.exp(-t / 0.01)), n) + 0.45 * osc(tone * 1.59, n, 0.3)) * env_exp(n, 0.055, 0.0008)
+	crack = svf(rng.standard_normal(n), 2600, 1.1, "bp") * np.exp(-t / 0.003) * np.clip(t / 0.0003, 0, 1)
+	wires = svf(rng.standard_normal(n), 1900, 0.6, "hp")
+	wires = svf(wires, 7800 * bright, 0.55)
+	wires = wires * (0.6 * env_exp(n, tau * 0.35, 0.0008) + 0.4 * env_exp(n, tau, 0.0015))
+	return (body * 0.6 + crack * 0.7 + wires * 0.95) * vel
 
 
 def d_clap(vel, rng, tau=0.12):
@@ -1751,7 +2390,7 @@ class Song:
 			rev = svf(rev, 250, 0.7, "hp")
 			mix[0] += fft_conv(rev, self.ir[0])
 			mix[1] += fft_conv(rev, self.ir[1])
-		mix = svf2(mix, 28.0, 0.7, "hp")
+		mix = svf2(mix, 32.0, 0.7, "hp")
 		if self.master_lp:
 			mix = svf2(mix, self.master_lp, 0.7)
 		# fold the tail back onto the start -> seamless loop
@@ -1813,6 +2452,17 @@ def glue(x, thr_db=-17.0, ratio=1.8, blk=441):
 	return x * ge
 
 
+def mono_low(x, fc=140.0):
+	"""Mid/side: high-pass the side channel so everything below ~fc is mono (tight low end, phone-safe,
+	no phase cancellation when the device sums to mono). Circular filtering keeps the loop seamless."""
+	if x.ndim != 2 or not np.any(x):
+		return x
+	m = (x[0] + x[1]) * 0.5
+	sd = (x[0] - x[1]) * 0.5
+	sd = svf_circ(sd, fc, 0.6, "hp", pad=min(len(sd), 44100))
+	return np.stack([m + sd, m - sd])
+
+
 def master(x, target_rms_db=-15.5, ceiling_db=-1.0):
 	rms = math.sqrt(float(np.mean(x ** 2)))
 	x = x * (10 ** (target_rms_db / 20.0) / max(rms, 1e-9))
@@ -1820,16 +2470,24 @@ def master(x, target_rms_db=-15.5, ceiling_db=-1.0):
 	return soft_ceiling(x, ceiling_db)
 
 
-def master_layers(base, hi, target_rms_db=-15.5, ceiling_db=-1.0):
-	"""Glue + level both layers with the SAME gains (so they sum like the full arrangement), limit the sum,
-	then safety-limit each layer on its own."""
-	base = glue(base)
+MUSIC_PW_TARGET = -19.5    # phone-weighted RMS of every base loop (dBFS): equal loudness on a phone speaker
+MUSIC_RMS_CAP = -13.5      # ...but never hotter than this plain RMS (protects bass-heavy tracks from over-limiting)
+
+
+def master_layers(base, hi, target_rms_db=MUSIC_PW_TARGET, ceiling_db=-1.0):
+	"""Mono-ise the lows, glue, then level both layers with the SAME gain (so they sum like the full arrangement)
+	by phone-weighted loudness (see pw()), limit the sum, then safety-limit each layer on its own."""
+	base = glue(mono_low(base))
 	if np.any(hi):
-		hi = glue(hi, thr_db=-19.0)
-	g = 10 ** (target_rms_db / 20.0) / max(1e-9, math.sqrt(float(np.mean(base ** 2))))
+		hi = glue(mono_low(hi), thr_db=-19.0)
+	wl = math.sqrt(float(np.mean(pw(base.mean(axis=0)) ** 2)))
+	raw = math.sqrt(float(np.mean(base ** 2)))
+	g = min(10 ** (target_rms_db / 20.0) / max(1e-9, wl), 10 ** (MUSIC_RMS_CAP / 20.0) / max(1e-9, raw))
 	base = base * g
 	hi = hi * g
 	env = limiter_env(base + hi, ceiling_db)
+	master_layers.gr_db = float(-20 * math.log10(max(1e-9, float(np.min(env)))))
+	master_layers.gr3 = float(np.mean(env < 10 ** (-3 / 20.0)))
 	base = base * env
 	hi = hi * env
 	base = soft_ceiling(base * limiter_env(base, ceiling_db), ceiling_db)
@@ -2123,41 +2781,6 @@ def hi_layer(s, spec, style, bass_oct=-1, bass_hp=90.0, arp_oct=1, hook=True, re
 
 
 # --------------------------------------------------------------------------------------- the songs
-
-def song_menu():
-	s = Song("menu", 100, 16, midi_of("F4"), "major", 11, swing=0.12, rt60=1.8)
-	s.stem("drums", -5, rev=0.12)
-	s.stem("kick", -6)
-	s.stem("bass", -9)
-	s.stem("pad", -17, rev=0.35)
-	s.stem("lead", 5, rev=0.22, dly=0.18)
-	s.stem("arp", -10, rev=0.25, dly=0.2)
-	kit = {
-		"kick": (P(d_kick, f0=130, tau=0.22, click=0.15), 0.0, "kick", 0.0),
-		"rim": (d_rim, 0.25, "drums", 0.004),
-		"snare": (P(d_snare, tone=210, tau=0.1), 0.05, "drums", 0.002),
-		"shaker": (d_shaker, -0.35, "drums", 0.004),
-		"hat": (P(d_hat, tau=0.03), 0.3, "drums", 0.003),
-	}
-	spec = dict(
-		chords=[0, 5, 3, 4] * 2 + [3, 4, 5, 0, 3, 4, 1, 4],
-		sections=[(0, 8, "A"), (8, 16, "B")], fill_bars=[7, 15], kit=kit,
-		drums={
-			"A": {"kick": "x.....x...x.....", "rim": "....x.......x...", "shaker": "x.g.x.g.x.g.x.g."},
-			"B": {"kick": "x.....x...x...x.", "snare": "....x.......x...", "shaker": "xgxgxgxgxgxgxgxg", "hat": "..x...x...x...x."},
-			"fill": {"snare": "....x.......x.xg", "kick": "x.....x...x....."},
-		},
-		bass=dict(inst=i_bass_round, pattern={"A": "R-....R-..5-..O.", "B": "R-..R-..5-..O-L."}),
-		pad=dict(inst=P(i_pad, cut=1300, a=0.6), sections={"A": "hold", "B": "hold"}, center=62, vel=0.55),
-		lead=dict(inst=P(i_pluck, t60=0.9, bright=0.6), center=74, seed=4, motifs={
-			"a": "x-.x..x-x-..x-..", "b": "x-x-x-..x-----..", "c": "..x-x-x-x...x-x-", "d": "x---x---x-------", "e": "=a", "f": "=c"},
-			form={"A": "aeab", "B": "cfcd"}, double=0.0, gate=0.9),
-		arp=dict(inst=P(i_marimba, bright=0.8), pattern=[0, 2, 1, 3, 2, 1], sections={"B": "x.x.x.x.x.x.x.x."}, octave=1, vel=0.55, pan=0.4),
-	)
-	hi_layer(s, spec, "chill", arp_inst=i_kalimba, arp="x.x.x.xxx.x.x.xx")
-	arrange(s, spec)
-	return s
-
 
 def song_candy():
 	s = Song("candy", 124, 16, midi_of("C4"), "major", 21, rt60=1.5)
@@ -2574,10 +3197,175 @@ def song_lava():
 	return s
 
 
+def i_fmpluck(f, dur, vel, rng, ratio=2.0, index=2.2, tau=0.28, det=0.0025):
+	"""FM pluck: bright decaying-index attack over a sine body; slightly detuned L/R pair for width."""
+	n = ns(dur + tau * 3 + 0.05)
+	t = tv(n)
+	idx = index * (0.6 + 0.5 * vel) * np.exp(-t / 0.045) + 0.12
+	body = 0.45 * osc(f, n)
+	L = fm(f * (1 - det), n, ratio, idx) + body
+	R = fm(f * (1 + det), n, ratio, idx, 0.3) + body
+	env = env_exp(n, tau, a=0.0012) * env_adsr(n, 0.001, 10.0, 1.0, 0.07, dur)
+	return np.stack([L * env, R * env]) * vel * 0.75
+
+
+def i_saw_lead(f, dur, vel, rng, cut=3000, a=0.006, rel=0.09, voices=5, cents=11, vib=0.007, sub=0.3):
+	"""Supersaw lead: detuned saw stack spread L/R, plucky filter envelope, delayed vibrato, sub sine."""
+	n = ns(dur + rel * 5)
+	t = tv(n)
+	vb = 1 + vib * np.sin(TAU * 5.6 * t + rng.uniform(0, 6)) * np.clip((t - 0.15) / 0.25, 0, 1)
+	fe = np.exp(-t / 0.12)
+	L = np.zeros(n)
+	R = np.zeros(n)
+	for v in range(voices):
+		d = (v / (voices - 1)) * 2 - 1
+		sig = wt_env("saw", f * vb * 2 ** (cents * d / 1200.0), n, cut * 0.45, cut * (0.8 + 0.4 * vel), fe, rng.random())
+		L += sig * (0.5 - 0.4 * d)
+		R += sig * (0.5 + 0.4 * d)
+	s = osc(f * vb, n) * sub
+	env = env_adsr(n, a, 0.35, 0.75, rel, dur)
+	g = 1.6 / voices
+	return np.stack([(L * g + s) * env, (R * g + s) * env]) * vel
+
+
+def song_menu():
+	"""Main menu (refresh): warm, friendly and modern - FM-pluck hook, e-piano comping, soft supersaw bed,
+	snappy lo-fi pop groove. F major, 100 bpm."""
+	s = Song("menu", 100, 16, midi_of("F4"), "major", 13, swing=0.1, rt60=1.9, damp=5200)
+	s.delay_beats = 0.75
+	s.stem("drums", -6, rev=0.12)
+	s.stem("kick", -6.5)
+	s.stem("bass", -10, duck=0.3)
+	s.stem("pad", -13, rev=0.25, duck=0.3)
+	s.stem("lead", -7.5, rev=0.2, dly=0.2)
+	s.stem("lead2", -19, rev=0.4, duck=0.45, hp=200)
+	s.stem("arp", -12, rev=0.28, dly=0.18)
+	kit = {
+		"kick": (P(d_kick, f0=140, tau=0.22, click=0.2, drive=1.4), 0.0, "kick", 0.0),
+		"snap": (d_snap, 0.1, "drums", 0.003),
+		"snare": (P(d_snare, tone=220, tau=0.09, bright=0.9), 0.0, "drums", 0.002),
+		"shaker": (d_shaker, -0.35, "drums", 0.004),
+		"hat": (P(d_hat, tau=0.025), 0.3, "drums", 0.003),
+		"rim": (d_rim, -0.25, "drums", 0.003),
+	}
+	spec = dict(
+		chords=[0, 4, 5, 3] * 2 + [3, 4, 2, 5, 3, 4, 0, 4],
+		sections=[(0, 8, "A"), (8, 16, "B")], fill_bars=[7, 15], kit=kit,
+		drums={
+			"A": {"kick": "x.....x...x.....", "snap": "....x.......x...", "shaker": "x.g.x.g.x.g.x.g.", "rim": "..........x....."},
+			"B": {"kick": "x.....x...x...x.", "snare": "....x.......x...", "snap": "....x.......x...", "shaker": "xgxgxgxgxgxgxgxg", "hat": "..x...x...x...x."},
+			"fill": {"snare": "....x.......x.xg", "kick": "x.....x...x....."},
+		},
+		bass=dict(inst=i_bass_round, pattern={"A": "R-....R-..5-..O.", "B": "R-..R-..5-..O-L."}, gate=0.8),
+		pad=dict(inst=i_epiano, sections={"A": "x-....x-..x-....", "B": "x-..x-..x-..x-.."}, center=64, vel=0.5, sevenths=True),
+		lead=dict(inst=P(i_fmpluck, index=2.0, tau=0.3), center=76, seed=7, motifs={
+			"a": "x.x.x-..x.x-x...", "b": "x-x-x-..x-----..", "c": "..x.x.x-x...x-x.", "d": "x---x---x-------", "e": "=a", "f": "=c"},
+			form={"A": "aeab", "B": "cfcd"}, double=0.0, gate=0.85),
+		lead2=dict(inst=P(i_pad, cut=1500, voices=5, cents=16, a=0.4, r=0.8), center=72, seed=17, stem="lead2", motifs={
+			"a": "x---------------", "b": "x-------x-------"}, form={"B": "abab"}),
+		arp=dict(inst=i_kalimba, pattern=[0, 2, 1, 3, 2, 1], sections={"B": "x.x.x.x.x.x.x.x."}, octave=1, vel=0.5, pan=0.4),
+	)
+	hi_layer(s, spec, "chill", arp_inst=P(i_marimba, bright=0.9), arp="x.x.x.xxx.x.x.xx", hook_inst=P(i_bell, ratio=2.0, index=1.0, tau=0.6))
+	arrange(s, spec)
+	return s
+
+
+def song_map():
+	"""Adventure map: bright, curious, 'setting off on a journey' - G mixolydian (the flat-7 lift), kalimba +
+	FM-pluck melody, marimba ostinato, airy pad, hand percussion. 98 bpm, 12 bars."""
+	s = Song("map", 98, 12, midi_of("G4"), "mixolydian", 131, swing=0.14, rt60=2.2, damp=5600)
+	s.delay_beats = 0.75
+	s.stem("drums", -7, rev=0.15)
+	s.stem("kick", -7.5)
+	s.stem("bass", -11, duck=0.25)
+	s.stem("pad", -15, rev=0.35, hp=220)
+	s.stem("lead", -8, rev=0.22, dly=0.2)
+	s.stem("lead2", -12, rev=0.3, dly=0.15)
+	s.stem("arp", -13, rev=0.25, dly=0.15, hp=200)
+	kit = {
+		"kick": (P(d_kick, f0=125, tau=0.25, click=0.12, drive=1.3), 0.0, "kick", 0.0),
+		"shaker": (d_shaker, 0.35, "drums", 0.004),
+		"cga": (P(d_conga, f=340), -0.35, "drums", 0.004),
+		"cgl": (P(d_conga, f=240), 0.35, "drums", 0.004),
+		"snap": (d_snap, 0.0, "drums", 0.003),
+		"wood": (P(d_wood, f=1200), 0.45, "drums", 0.003),
+		"tom": (P(d_tom, f=140), -0.3, "drums", 0.0),
+		"tom2": (P(d_tom, f=105), 0.3, "drums", 0.0),
+	}
+	spec = dict(
+		chords=[0, 6, 3, 0, 0, 6, 3, 4, 3, 6, 0, 4],
+		sections=[(0, 4, "A"), (4, 8, "B"), (8, 12, "C")], fill_bars=[7, 11], kit=kit,
+		drums={
+			"A": {"kick": "x.......x.......", "shaker": "x.g.x.g.x.g.x.g.", "cga": "......x.......x.", "wood": "x..x..x........."},
+			"B": {"kick": "x.....x.x.......", "shaker": "xgxgxgxgxgxgxgxg", "cga": "..x...x...x...x.", "cgl": "x.....x...x.....", "snap": "....x.......x..."},
+			"C": {"kick": "x.....x.x...x...", "shaker": "xgxgxgxgxgxgxgxg", "cga": "..x.x.x...x.x.x.", "cgl": "x.....x...x.....", "snap": "....x.......x..."},
+			"fill": {"tom": "........x.x.....", "tom2": "............x.x."},
+		},
+		bass=dict(inst=P(i_bass_pluck, c_hi=1600, tau=0.08), pattern={"A": "R-......R-....5.", "B": "R-....R-5-....O.", "C": "R-..R-..5-..O-L."}, gate=0.8),
+		pad=dict(inst=P(i_air, a=0.8, r=1.2), sections={"A": "hold", "B": "hold", "C": "hold"}, center=62, vel=0.5, add9=True),
+		lead=dict(inst=P(i_fmpluck, index=2.4, tau=0.3), center=79, seed=137, motifs={
+			"a": "x.x.x-x.x---....", "b": "x.x.x.x.x-x-x---", "c": "x-x-x.x.x-......", "d": "x.x.x.x.x-------", "e": "=a", "f": "=c"},
+			form={"A": "....", "B": "aeab", "C": "cfcd"}, double=0.0, gate=0.9),
+		lead2=dict(inst=i_kalimba, center=79, seed=139, stem="lead2", pan=-0.25, motifs={
+			"a": "x...x.x.x...x...", "b": "x.......x.x.x..."}, form={"A": "abab", "C": "abab"}),
+		arp=dict(inst=P(i_marimba, bright=0.8), pattern=[0, 2, 4, 2, 1, 3], sections={"A": "x.x.x.x.x.x.x.x.", "B": "x.x.x.x.x.x.x.x.", "C": "x.xxx.xxx.xxx.xx"}, octave=1, vel=0.5, pan=0.4),
+	)
+	hi_layer(s, spec, "chill", arp_inst=P(i_pluck, t60=0.6, bright=0.75), hook_inst=P(i_bell, ratio=2.0, index=1.1, tau=0.55))
+	arrange(s, spec)
+	return s
+
+
+def song_boss():
+	"""Boss fight: urgent, heroic and heavy but still bouncy-cute - C minor, 144 bpm, layered big kick + snare/clap,
+	sidechained driving bass, gated supersaw stabs, supersaw lead hook, taiko-ish toms. 18 bars (8 + 8 + 2 build)."""
+	s = Song("boss", 144, 18, midi_of("C4"), "minor", 151, rt60=1.5, damp=5000)
+	s.delay_beats = 0.75
+	s.duck_tau = 0.09
+	s.stem("drums", -8.5, rev=0.1)
+	s.stem("kick", -7.5)
+	s.stem("bass", -14.5, duck=0.55)
+	s.stem("pad", -9.5, rev=0.18, duck=0.6, hp=150)
+	s.stem("lead", -7, rev=0.16, dly=0.18)
+	s.stem("arp", -11, rev=0.15, dly=0.15, duck=0.35)
+	kit = {
+		"kick": (P(d_kick, f0=185, f1=48, tau=0.22, click=0.45, drive=2.2), 0.0, "kick", 0.0),
+		"snare": (P(d_snare, tone=205, tau=0.14, bright=1.0), 0.0, "drums", 0.0),
+		"clap": (P(d_clap, tau=0.12), 0.0, "drums", 0.0),
+		"hat": (P(d_hat, tau=0.022), 0.3, "drums", 0.0),
+		"ohat": (P(d_hat, tau=0.11), -0.3, "drums", 0.0),
+		"taiko": (P(d_tom, f=78), 0.0, "drums", 0.0),
+		"tom": (P(d_tom, f=135), -0.35, "drums", 0.0),
+		"tom2": (P(d_tom, f=100), 0.35, "drums", 0.0),
+		"crash": (P(d_crash, tau=1.1), 0.0, "drums", 0.0),
+	}
+	spec = dict(
+		chords=[0, 5, 2, 6, 0, 5, 3, 4, 5, 6, 0, 0, 5, 6, 4, 4, 5, 6],
+		sections=[(0, 8, "A"), (8, 16, "B"), (16, 18, "C")], fill_bars=[7, 15, 17], crash_bars=[0, 8], kit=kit,
+		drums={
+			"A": {"kick": "x...x...x...x...", "snare": "....x.......x...", "hat": "xgxgxgxgxgxgxgxg", "taiko": "x.........x....."},
+			"B": {"kick": "x...x...x...x.x.", "snare": "....x.......x...", "clap": "....x.......x...", "hat": "xgxgxgxgxgxgxgxg", "ohat": "..x...x...x...x."},
+			"C": {"kick": "x.......x.......", "taiko": "x..x..x...x..x..", "snare": "........x.x.xxxx"},
+			"fill": {"tom": "........x.x.x...", "tom2": ".........x.x.xx.", "snare": "....x.......x.xx"},
+		},
+		bass=dict(inst=i_bass_drive, pattern={"A": "R.RRR.RRR.RRO.RR", "B": "R.RRR.RRR.RRO.RL", "C": "R.R.R.R.RRRRRRRR"}, gate=0.7),
+		pad=dict(inst=P(i_pad, cut=2600, voices=7, cents=22, a=0.004, r=0.12, s=0.7), sections={"A": "x..x..x...x..x..", "B": "x-..x-..x-..x-..", "C": "x..x..x.x.x.x.x."}, center=63, vel=0.5),
+		lead=dict(inst=P(i_saw_lead, cut=3400, vib=0.008), center=72, seed=157, motifs={
+			"a": "x-x-x.x-x---x.x.", "b": "x-x-x-x-x-------", "c": "x.xx.xx.x-x-x---", "d": "x---x---x-x-x---", "e": "=a", "f": "=c"},
+			form={"A": "....", "B": "aeab", "C": "cd"}, double=0.3, gate=0.88),
+		arp=dict(inst=P(i_arp, kind="square", c_lo=700, c_hi=4200, tau=0.07), pattern=[0, 2, 1, 3, 2, 4, 3, 2], sections={"A": "xxxxxxxxxxxxxxxx", "C": "xxxxxxxxxxxxxxxx"}, octave=1, vel=0.45, pan=0.4, gate=0.5),
+	)
+	hi_layer(s, spec, "drive", bass_hp=60.0, arp="x.x.x.x.x.x.x.x.", arp_oct=1, rel=dict(drums=-1.5),
+		drums={"hh": "x.X.x.X.x.X.x.X.", "ride": "x...x...x...x...", "clap": "....x.......x...", "snr": "..........g...g."},
+		arp_inst=P(i_arp, kind="saw", c_lo=800, c_hi=3800, tau=0.05), hook_inst=P(i_saw_lead, cut=3200, voices=3, sub=0.0))
+	s.cfg["h_drums"]["lp"] = 8500.0   # keep the 16th-note energy crisp but not fizzy
+	arrange(s, spec)
+	return s
+
+
 SONGS = {
 	"menu": song_menu, "candy": song_candy, "bubble": song_bubble, "neon": song_neon, "ocean": song_ocean,
 	"galaxy": song_galaxy, "jungle": song_jungle, "crystal": song_crystal, "sunset": song_sunset,
-	"aurora": song_aurora, "lava": song_lava,
+	"aurora": song_aurora, "lava": song_lava, "map": song_map, "boss": song_boss,
 }
 
 
@@ -2605,15 +3393,93 @@ def build_music(names=None):
 		encode_ogg(hi, out_hi, 80)
 		full = base + hi
 		rms = lambda x: math.sqrt(float(np.mean(x ** 2)))
-		print("music %-8s %5.2fs %3d bpm %2d bars  base %5.0f KB rms %5.1f | hi %5.0f KB rms %5.1f | full rms %5.1f peak %5.2f dBFS" % (
+		print("music %-8s %5.2fs %3d bpm %2d bars  base %5.0f KB rms %5.1f pw %5.1f | hi %5.0f KB rms %5.1f | full rms %5.1f peak %5.2f dBFS | limiter max %.1f dB, >3 dB %.1f%%" % (
 			name, base.shape[1] / SR, song.bpm, song.bars, os.path.getsize(out) / 1024, _db(rms(base)),
-			os.path.getsize(out_hi) / 1024, _db(rms(hi)), _db(rms(full)), _db(float(np.max(np.abs(full))))))
+			_db(rms(pw(base.mean(axis=0)))), os.path.getsize(out_hi) / 1024, _db(rms(hi)), _db(rms(full)),
+			_db(float(np.max(np.abs(full)))), master_layers.gr_db, master_layers.gr3 * 100))
 		root_name = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"][song.root % 12]
 		print("      TRACK %-8s bpm=%d root=%s(%d) scale=%s" % (name, song.bpm, root_name, song.root, song.scale))
 
 
+# ============================================================================================= QA check
+
+def _read_audio(path):
+	"""-> float array (channels, n). WAV via the wave module, OGG decoded with ffmpeg."""
+	if path.endswith(".wav"):
+		with wave.open(path) as w:
+			ch = w.getnchannels()
+			x = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float64) / 32768.0
+		return x.reshape(-1, ch).T
+	raw = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", path, "-f", "s16le", "-ac", "2", "-ar", str(SR), "-"],
+		capture_output=True, check=True).stdout
+	return (np.frombuffer(raw, "<i2").astype(np.float64) / 32768.0).reshape(-1, 2).T
+
+
+def check(max_mb=18.0):
+	"""Objective report for every asset: length, peak, RMS, phone-weighted loudness, >8 kHz share, DC, edge/seam
+	steps (clicks), stereo width; music: base/_hi equal length = bars*4*60/bpm, seamless seam. Exit 1 on failure.
+	Limits: peak < -0.3 dBFS, |DC| < 0.002, >8 kHz share < 12 %, SFX first/last sample < 0.02 (no edge click),
+	loop seam step <= 1.5x the largest step in the 4000 samples around it, total size <= max_mb."""
+	fails = []
+	print("%-20s %6s %7s %6s %7s %6s %7s %6s %6s %6s" % ("file", "len_s", "peak", "rms", "wloud", ">8k%", "dc", "edge", "seam", "width"))
+	rows = {}
+	for d in (SFX_DIR, MUSIC_DIR):
+		for f in sorted(os.listdir(d)):
+			if not f.endswith((".wav", ".ogg")):
+				continue
+			x = _read_audio(os.path.join(d, f))
+			m = x.mean(axis=0)
+			n = x.shape[1]
+			peak = float(np.max(np.abs(x)))
+			rms = math.sqrt(float(np.mean(x ** 2)))
+			spec = np.abs(np.fft.rfft(m * np.hanning(n))) ** 2
+			fr = np.fft.rfftfreq(n, 1.0 / SR)
+			hi8 = float(np.sum(spec[fr > 8000]) / max(1e-12, float(np.sum(spec))))
+			dc = float(np.max(np.abs(x.mean(axis=1))))
+			loop = f.endswith(".ogg")
+			if loop:
+				wl = _db(math.sqrt(float(np.mean(pw(m) ** 2))))
+				dif = np.abs(np.diff(np.concatenate([x[:, -2000:], x[:, :2000]], axis=1), axis=1)).max(axis=0)
+				seam = float(np.max(np.abs(x[:, 0] - x[:, -1])) / max(1e-9, float(np.max(np.delete(dif, 1999)))))
+				edge = 0.0
+			else:
+				wl = st_loud(m, 0.1)
+				seam = 0.0
+				edge = float(max(np.max(np.abs(x[:, 0])), np.max(np.abs(x[:, -1]))))
+			sd = (x[0] - x[-1]) * 0.5
+			width = math.sqrt(float(np.mean(sd ** 2))) / max(1e-12, math.sqrt(float(np.mean(m ** 2))))
+			rows[f] = n
+			print("%-20s %6.2f %7.2f %6.1f %7.1f %6.2f %7.4f %6.3f %6.2f %6.2f" % (f, n / SR, _db(peak), _db(rms), wl,
+				hi8 * 100, dc, edge, seam, width))
+			if _db(peak) >= -0.3:
+				fails.append("%s: peak %.2f dBFS" % (f, _db(peak)))
+			if dc >= 0.002:
+				fails.append("%s: DC offset %.4f" % (f, dc))
+			if hi8 >= 0.12:
+				fails.append("%s: harsh, %.1f %% energy above 8 kHz" % (f, hi8 * 100))
+			if edge >= 0.02:
+				fails.append("%s: edge click (first/last sample %.3f)" % (f, edge))
+			if seam > 1.5:
+				fails.append("%s: loop seam step %.2fx" % (f, seam))
+	for name in SONGS:
+		a, b = rows.get(name + ".ogg"), rows.get(name + "_hi.ogg")
+		if a is None or b is None or a != b:
+			fails.append("%s: base/hi length mismatch (%s vs %s samples)" % (name, a, b))
+	total = sum(os.path.getsize(os.path.join(d, f)) for d in (SFX_DIR, MUSIC_DIR) for f in os.listdir(d)
+		if f.endswith((".wav", ".ogg"))) / 1048576.0
+	print("total audio size: %.2f MB (budget %.0f MB)" % (total, max_mb))
+	if total > max_mb:
+		fails.append("total size %.2f MB > %.0f MB" % (total, max_mb))
+	for f in fails:
+		print("FAIL", f)
+	print("AUDIO CHECK: %s (%d issues)" % ("PASS" if not fails else "FAIL", len(fails)))
+	return 0 if not fails else 1
+
+
 def main(argv):
 	what = argv[1] if len(argv) > 1 else "all"
+	if what == "check":
+		sys.exit(check())
 	if what in ("all", "sfx"):
 		build_sfx(argv[2:] if what == "sfx" else None)
 	if what in ("all", "music"):

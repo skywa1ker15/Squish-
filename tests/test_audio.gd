@@ -3,13 +3,28 @@ extends SceneTree
 ## sane length; base/hi layers have identical length matching the track's bars & bpm and loop (also in .import);
 ## the AudioManager API (play_sfx / play_music / stop_music / haptic / settings / pause filter / set_intensity /
 ## set_fever / beat clock / combo_pitch / ducking / layer sync / anti-fatigue) behaves; total size budget holds.
+## v1.2: every V12 sfx id / jingle / track (map, boss) exists, is registered and loads; frequent sounds have >= 3
+## variants; every WAV peaks below -0.3 dBFS with no DC offset and no edge click; jingles duck the music.
+## (Full objective QA incl. OGG peaks / loudness / loop seams: python3 tools/gen_audio.py check)
 ## Usage: godot --headless --path . -s res://tests/test_audio.gd
 
 const JINGLES := ["game_over", "new_best", "unlock", "combo_big", "purchase", "reward", "milestone", "fever_start",
-	"zone_change", "level_up", "capsule", "chaser", "event_start"]
+	"zone_change", "level_up", "capsule", "chaser", "event_start",
+	"boss_roar", "boss_defeat", "chest_open", "chest_reveal", "item_unlock", "pass_tier", "finish", "slowtime_on",
+	"level_complete", "level_fail", "world_complete"]
+const LONG_JINGLES := ["world_complete"]   ## may run up to 4 s
+const V12_SFX := ["powerup_spawn", "powerup_pickup", "powerup_end", "shield_up", "shield_break", "magnet_on",
+	"giant_on", "ghost_on", "slowtime_on", "star_1", "star_2", "star_3", "checkpoint", "finish", "boss_roar", "boss_hit",
+	"boss_attack", "boss_defeat", "chest_open", "chest_reveal", "pass_tier", "item_unlock", "coin_fly", "map_step",
+	"ui_tab", "ui_back", "purchase", "level_complete", "level_fail", "world_complete"]
+const V12_JINGLES := ["level_complete", "level_fail", "world_complete"]
+const V12_TRACKS := ["menu", "map", "boss"]
+const PEAK_MAX := 0.9661   ## -0.3 dBFS
+const DC_MAX := 0.002
 const NEW_SFX := ["near_miss", "dash", "charge", "smash", "perfect", "fever_start", "fever_end", "zone_change",
 	"event_start", "chaser", "level_up", "capsule"]
-const FREQUENT := ["squish", "collect", "bounce", "hit", "near_miss", "wall"]
+const FREQUENT := ["squish", "collect", "bounce", "hit", "near_miss", "wall", "powerup_pickup", "star_1", "star_2",
+	"star_3", "coin_fly", "map_step", "boss_hit"]
 const MAX_MB := 18.0
 
 var _fails := 0
@@ -41,6 +56,27 @@ func _initialize() -> void:
 		if not audio.SFX_NAMES.has(n) or not audio.MIX.has(n):
 			missing_new += 1
 	_check(missing_new == 0, "all %d v1.1 sfx names registered with a mix entry" % NEW_SFX.size())
+	var missing_v12: Array[String] = []
+	for n in V12_SFX:
+		if not audio.SFX_NAMES.has(n) or not audio.MIX.has(n) or not audio.has_sfx(n) or audio.get_sfx_stream(n) == null:
+			missing_v12.append(n)
+	_check(missing_v12.is_empty(), "all %d v1.2 sfx ids registered, mixed and loadable %s" % [V12_SFX.size(), missing_v12])
+	var undocked := 0
+	for n in V12_JINGLES:
+		if not audio.DUCK.has(n) or float(audio.DUCK[n][0]) > -6.0 or float(audio.DUCK[n][1]) < 1.5:
+			undocked += 1
+	_check(undocked == 0, "jingles level_complete / level_fail / world_complete duck the music (>= 6 dB, >= 1.5 s)")
+	var missing_tracks := 0
+	for t in V12_TRACKS:
+		if not audio.MUSIC_TRACKS.has(t) or not audio.TRACK_INFO.has(t) \
+				or not ResourceLoader.exists("res://assets/audio/music/%s_hi.ogg" % t):
+			missing_tracks += 1
+	_check(missing_tracks == 0, "v1.2 tracks menu / map / boss registered with TRACK_INFO and both layers")
+	var bad_scale := 0
+	for t in audio.TRACK_INFO.keys():
+		if not audio.SCALES.has(str(audio.TRACK_INFO[t][2])):
+			bad_scale += 1
+	_check(bad_scale == 0, "every track's scale is known to combo_pitch()")
 	var few := 0
 	for n in FREQUENT:
 		if int(audio.VARIANTS.get(n, 1)) < 3:
@@ -53,6 +89,9 @@ func _initialize() -> void:
 		for k in range(2, int(audio.VARIANTS[n]) + 1):
 			names.append("%s_%d" % [n, k])
 	var bad_sfx := 0
+	var hot := 0
+	var dc_bad := 0
+	var edge_bad := 0
 	for n in names:
 		var s: AudioStream = audio.get_sfx_stream(n)
 		if s == null:
@@ -61,6 +100,8 @@ func _initialize() -> void:
 			continue
 		var length := s.get_length()
 		var max_len := 3.0 if JINGLES.has(n) else 1.2
+		if LONG_JINGLES.has(n):
+			max_len = 4.0
 		if length < 0.05 or length > max_len:
 			_check(false, "sfx %s length %.2fs within (0.05, %.1f)" % [n, length, max_len])
 			bad_sfx += 1
@@ -68,7 +109,21 @@ func _initialize() -> void:
 		if peak >= 0.0 and peak < 0.3:
 			_check(false, "sfx %s non-silent (peak %.3f)" % [n, peak])
 			bad_sfx += 1
+		if peak >= PEAK_MAX:
+			_check(false, "sfx %s peak %.2f dBFS < -0.3 dBFS" % [n, linear_to_db(peak)])
+			hot += 1
+		var st := _wav_stats(s)
+		if st.size() == 3:
+			if absf(st[0]) >= DC_MAX:
+				_check(false, "sfx %s DC offset %.4f" % [n, st[0]])
+				dc_bad += 1
+			if maxf(st[1], st[2]) >= 0.02:
+				_check(false, "sfx %s starts/ends silent (%.3f / %.3f)" % [n, st[1], st[2]])
+				edge_bad += 1
 	_check(bad_sfx == 0, "all %d sfx files load, non-silent, correct length" % names.size())
+	_check(hot == 0, "every sfx peaks below -0.3 dBFS (no clipping)")
+	_check(dc_bad == 0, "no sfx has a DC offset (|mean| < %.3f)" % DC_MAX)
+	_check(edge_bad == 0, "every sfx starts and ends at silence (no edge clicks)")
 
 	# ---------------------------------------------------------------- music assets (base + intensity layer)
 	var bad_music := 0
@@ -361,6 +416,31 @@ func _wav_peak(s: AudioStream) -> float:
 		peak = maxi(peak, absi(v))
 		i += 2
 	return float(peak) / 32768.0
+
+
+## [mean (DC), |first sample|, |last sample|] of a 16-bit PCM AudioStreamWAV (all channels), or [] if compressed.
+func _wav_stats(s: AudioStream) -> Array:
+	if not (s is AudioStreamWAV):
+		return []
+	var w := s as AudioStreamWAV
+	if w.format != AudioStreamWAV.FORMAT_16_BITS:
+		return []
+	var d := w.data
+	var count := d.size() / 2
+	if count == 0:
+		return []
+	var sum := 0.0
+	var i := 0
+	while i + 1 < d.size():
+		sum += float(d.decode_s16(i))
+		i += 2
+	var ch := 2 if w.stereo else 1
+	var first := 0.0
+	var last := 0.0
+	for c in ch:
+		first = maxf(first, absf(float(d.decode_s16(c * 2))))
+		last = maxf(last, absf(float(d.decode_s16((count - ch + c) * 2))))
+	return [sum / float(count) / 32768.0, first / 32768.0, last / 32768.0]
 
 
 func _ogg_bytes(ogg: AudioStreamOggVorbis) -> int:

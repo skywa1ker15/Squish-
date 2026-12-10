@@ -8,9 +8,15 @@ extends Node
 ##   combo_big, split, merge, squeeze, unsqueeze, hit, death, game_over, milestone, new_best, warning, whoosh,
 ##   safe_zone, spawn, ui_click, ui_back, ui_toggle, purchase, unlock, error, reward, countdown, go,
 ##   near_miss, dash, charge, smash, perfect, fever_start, fever_end, zone_change, event_start, chaser,
-##   level_up, capsule
-## Music tracks: menu, candy, bubble, neon, ocean, galaxy, jungle, crystal, sunset, aurora, lava
+##   level_up, capsule,
+##   v1.2: powerup_spawn, powerup_pickup, powerup_end, shield_up, shield_break, magnet_on, giant_on, ghost_on,
+##   slowtime_on, star_1, star_2, star_3, checkpoint, finish, boss_roar, boss_hit, boss_attack, boss_defeat,
+##   chest_open, chest_reveal, pass_tier, item_unlock, coin_fly, map_step, ui_tab,
+##   jingles level_complete, level_fail, world_complete (duck the music while they play)
+## Music tracks: menu, candy, bubble, neon, ocean, galaxy, jungle, crystal, sunset, aurora, lava, map, boss
 ##   each = <id>.ogg (base) + <id>_hi.ogg (intensity layer: same length/tempo/key, seamless loop).
+##   SFX are loudness-normalised by "phone-weighted" short-term loudness and music loops by phone-weighted
+##   RMS (tools/gen_audio.py), so levels stay consistent on small speakers; MIX trims set the in-game balance.
 ##
 ## Adaptive music API (v1.1):
 ##   set_intensity(v)   0..1 — crossfades the hi layer in (0 silent → 1 full) and opens the music filter a bit.
@@ -37,9 +43,15 @@ const SFX_NAMES: Array[String] = [
 	"unlock", "error", "reward", "countdown", "go",
 	"near_miss", "dash", "charge", "smash", "perfect", "fever_start", "fever_end", "zone_change", "event_start",
 	"chaser", "level_up", "capsule",
+	# v1.2
+	"powerup_spawn", "powerup_pickup", "powerup_end", "shield_up", "shield_break", "magnet_on", "giant_on",
+	"ghost_on", "slowtime_on", "star_1", "star_2", "star_3", "checkpoint", "finish", "boss_roar", "boss_hit",
+	"boss_attack", "boss_defeat", "chest_open", "chest_reveal", "pass_tier", "item_unlock", "coin_fly", "map_step",
+	"ui_tab", "level_complete", "level_fail", "world_complete",
 ]
 const MUSIC_TRACKS: Array[String] = [
 	"menu", "candy", "bubble", "neon", "ocean", "galaxy", "jungle", "crystal", "sunset", "aurora", "lava",
+	"map", "boss",
 ]
 ## Per-track musical facts (must match tools/gen_audio.py): [bpm, root pitch class (C=0), scale, bars]
 const TRACK_INFO := {
@@ -54,6 +66,8 @@ const TRACK_INFO := {
 	"sunset": [82.0, 3, "major", 12],
 	"aurora": [96.0, 9, "lydian", 12],
 	"lava": [136.0, 2, "dorian", 20],
+	"map": [98.0, 7, "mixolydian", 12],
+	"boss": [144.0, 0, "minor", 18],
 }
 const SCALES := {
 	"major": [0, 2, 4, 5, 7, 9, 11],
@@ -71,66 +85,105 @@ const COMBO_ROOT_LOW := 63         ## step 0 = the track's root in [D#4 .. D5]
 const VARIANTS := {
 	"squish": 4, "collect": 4, "bounce": 3, "hit": 3, "near_miss": 3, "wall": 3, "whoosh": 3, "smash": 3,
 	"dash": 2, "boing": 2,
+	"powerup_pickup": 3, "star_1": 3, "star_2": 3, "star_3": 3, "coin_fly": 3, "map_step": 3, "boss_hit": 3,
 }
 
 ## Per-sound mix: [trim_db, cooldown_s, max_simultaneous, priority (higher = harder to steal)]
 const MIX := {
-	"squish": [-6.0, 0.07, 2, 1],
+	"squish": [-8.0, 0.07, 2, 1],
 	"stretch": [-7.0, 0.22, 1, 0],
-	"bounce": [-4.0, 0.06, 2, 2],
-	"boing": [-3.0, 0.08, 2, 2],
-	"wall": [-6.0, 0.08, 2, 0],
+	"bounce": [-5.5, 0.06, 2, 2],
+	"boing": [-4.0, 0.08, 2, 2],
+	"wall": [-8.0, 0.08, 2, 0],
 	"collect": [-3.0, 0.02, 4, 2],
-	"collect_rare": [-1.5, 0.05, 2, 3],
+	"collect_rare": [-0.5, 0.05, 2, 3],
 	"collect_multi": [-2.0, 0.1, 1, 3],
 	"collect_heart": [-2.0, 0.1, 1, 3],
 	"combo": [-3.0, 0.0, 4, 2],
 	"combo_big": [-1.0, 0.2, 1, 4],
 	"split": [-2.0, 0.1, 1, 3],
-	"merge": [-2.0, 0.1, 1, 3],
+	"merge": [-5.0, 0.1, 1, 3],
 	"squeeze": [-4.0, 0.1, 1, 1],
 	"unsqueeze": [-4.0, 0.1, 1, 1],
-	"hit": [-1.0, 0.1, 1, 5],
-	"death": [0.0, 0.3, 1, 5],
+	"hit": [-3.0, 0.1, 1, 5],
+	"death": [-2.5, 0.3, 1, 5],
 	"game_over": [-1.0, 0.5, 1, 5],
 	"milestone": [-2.0, 0.25, 1, 4],
 	"new_best": [-1.0, 0.5, 1, 5],
 	"warning": [-6.0, 0.25, 1, 3],
-	"whoosh": [-5.0, 0.08, 2, 1],
+	"whoosh": [-4.0, 0.08, 2, 1],
 	"safe_zone": [-4.0, 0.4, 1, 3],
 	"spawn": [-3.0, 0.15, 1, 3],
-	"ui_click": [-6.0, 0.03, 2, 4],
-	"ui_back": [-6.0, 0.03, 2, 4],
-	"ui_toggle": [-6.0, 0.03, 2, 4],
-	"purchase": [-2.0, 0.2, 1, 5],
+	"ui_click": [-5.0, 0.03, 2, 4],
+	"ui_back": [-5.0, 0.03, 2, 4],
+	"ui_toggle": [-5.0, 0.03, 2, 4],
+	"purchase": [-1.0, 0.2, 1, 5],
 	"unlock": [-2.0, 0.2, 1, 5],
-	"error": [-4.0, 0.15, 1, 4],
-	"reward": [-2.0, 0.08, 2, 5],
+	"error": [-5.0, 0.15, 1, 4],
+	"reward": [-1.0, 0.08, 2, 5],
 	"countdown": [-3.0, 0.1, 1, 4],
 	"go": [-2.0, 0.1, 1, 4],
-	"near_miss": [-4.0, 0.09, 2, 2],
+	"near_miss": [-3.0, 0.09, 2, 2],
 	"dash": [-2.0, 0.12, 1, 3],
 	"charge": [-6.0, 0.25, 1, 2],
-	"smash": [-2.0, 0.05, 3, 3],
-	"perfect": [-2.0, 0.15, 1, 4],
-	"fever_start": [-0.5, 1.0, 1, 5],
+	"smash": [-3.5, 0.05, 3, 3],
+	"perfect": [-1.0, 0.15, 1, 4],
+	"fever_start": [-2.0, 1.0, 1, 5],
 	"fever_end": [-2.0, 1.0, 1, 4],
 	"zone_change": [-1.0, 1.0, 1, 5],
 	"event_start": [-1.5, 0.8, 1, 5],
 	"chaser": [-3.0, 0.8, 1, 4],
 	"level_up": [-1.0, 0.8, 1, 5],
 	"capsule": [-1.0, 0.5, 1, 5],
+	# v1.2 power-ups
+	"powerup_spawn": [-5.0, 0.5, 1, 2],
+	"powerup_pickup": [-1.5, 0.15, 1, 4],
+	"powerup_end": [-4.0, 0.3, 1, 3],
+	"shield_up": [-2.5, 0.3, 1, 4],
+	"shield_break": [-1.0, 0.15, 1, 5],
+	"magnet_on": [-3.0, 0.3, 1, 4],
+	"giant_on": [-2.0, 0.3, 1, 4],
+	"ghost_on": [-2.5, 0.3, 1, 4],
+	"slowtime_on": [-2.5, 0.3, 1, 4],
+	# v1.2 adventure
+	"star_1": [-2.0, 0.08, 1, 5],
+	"star_2": [-2.0, 0.08, 1, 5],
+	"star_3": [-1.5, 0.08, 1, 5],
+	"checkpoint": [-2.0, 0.8, 1, 4],
+	"finish": [-1.0, 1.0, 1, 5],
+	"boss_roar": [-1.5, 1.0, 1, 5],
+	"boss_hit": [-2.0, 0.08, 2, 4],
+	"boss_attack": [-3.0, 0.3, 1, 4],
+	"boss_defeat": [0.0, 1.5, 1, 5],
+	# v1.2 meta / UI
+	"chest_open": [-2.0, 0.4, 1, 5],
+	"chest_reveal": [-1.0, 0.4, 1, 5],
+	"pass_tier": [-2.0, 0.3, 1, 5],
+	"item_unlock": [-1.5, 0.3, 1, 5],
+	"coin_fly": [-7.0, 0.035, 3, 1],
+	"map_step": [-4.0, 0.06, 2, 2],
+	"ui_tab": [-3.5, 0.03, 2, 4],
+	# v1.2 jingles (music is ducked while they play)
+	"level_complete": [0.0, 1.0, 1, 6],
+	"level_fail": [-1.0, 1.0, 1, 6],
+	"world_complete": [0.0, 1.5, 1, 6],
 }
 const DEFAULT_MIX := [-3.0, 0.04, 2, 2]
 ## Exact-pitch sounds: no pitch jitter (melodic combo notes).
-const NO_JITTER := ["combo"]
+const NO_JITTER := ["combo", "star_1", "star_2", "star_3", "level_complete", "level_fail", "world_complete"]
 ## No volume randomisation (UI must feel consistent; combo volume is set by the caller).
-const NO_VOL_JITTER := ["ui_click", "ui_back", "ui_toggle", "combo", "countdown", "go"]
+const NO_VOL_JITTER := ["ui_click", "ui_back", "ui_toggle", "ui_tab", "combo", "countdown", "go", "star_1",
+	"star_2", "star_3", "level_complete", "level_fail", "world_complete"]
 const VOL_JITTER_DB := 1.2
 ## Stingers that briefly dip the music: name -> [duck_db, hold_s]
 const DUCK := {
 	"fever_start": [-3.0, 1.3], "zone_change": [-3.0, 1.5], "level_up": [-3.0, 1.6], "new_best": [-3.5, 1.8],
 	"death": [-3.5, 1.0], "game_over": [-3.0, 1.8], "combo_big": [-1.5, 0.7], "capsule": [-2.0, 1.4],
+	# v1.2: jingles dip the music hard for their whole length; big boss / reward moments dip briefly
+	"level_complete": [-9.0, 2.6], "level_fail": [-9.0, 2.0], "world_complete": [-10.0, 3.4],
+	"boss_roar": [-4.0, 1.4], "boss_defeat": [-6.0, 2.3], "finish": [-3.5, 1.2], "chest_reveal": [-3.0, 1.2],
+	"item_unlock": [-2.5, 1.2], "pass_tier": [-2.0, 0.9], "giant_on": [-2.0, 0.8], "slowtime_on": [-2.5, 1.0],
+	"shield_break": [-1.5, 0.5],
 }
 const DUCK_ATTACK := 0.035
 const DUCK_RELEASE := 0.45
@@ -275,7 +328,7 @@ func _setup() -> void:
 			else:
 				_music_hi.append(m)
 	# warm the cache a little at a time (UI sounds first, music last) so the first trigger never hitches
-	for n in ["ui_click", "ui_back", "ui_toggle", "whoosh"]:
+	for n in ["ui_click", "ui_back", "ui_toggle", "ui_tab", "whoosh"]:
 		_warm_queue.append(SFX_DIR + n + ".wav")
 	for n in SFX_NAMES:
 		for path in _variant_paths(n):
