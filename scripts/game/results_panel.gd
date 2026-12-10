@@ -410,9 +410,9 @@ func _paint_card(cv: Object) -> void:
 	# header ribbon
 	var daily_done: bool = run.get("mode", "") == "daily" and bool(run.get("daily_objective_met", false))
 	var hcol := Art.C_MINT if daily_done else Art.C_PINK
-	var hr := Rect2(Vector2(70, 0), Vector2(cw - 140, 116))
+	var hr := Rect2(Vector2(22, 0), Vector2(cw - 206, 116))   # leaves room for the coin pill (top right)
 	Art.glossy_rrect(cv, hr, 58.0, hcol, hcol.darkened(0.4), 1.0, 1.0)
-	Art.text(cv, hr.get_center(), "DAILY DONE!" if daily_done else "GAME OVER", 62, Color.WHITE, 13, hcol.darkened(0.5), 700, 1.0)
+	Art.text(cv, hr.get_center(), "DAILY DONE!" if daily_done else "GAME OVER", 54, Color.WHITE, 13, hcol.darkened(0.5), 700, 1.0)
 	Art.text(cv, Vector2(cw * 0.5, 158), _cause_text(), 28, Color(Art.C_TEXT, 0.7), 0, Color.BLACK, 600)
 	# score
 	var sy := _score_y
