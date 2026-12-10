@@ -1076,7 +1076,7 @@ class Banners extends Widget:
 				y = view.y * 0.32
 				life = maxf(count, 1.0) + 0.5
 			"streak":
-				y = safe_top + 196.0
+				y = safe_top + 262.0   # below the score's streak pill (ends ~y 153)
 				life = 1.6
 		var item := {"text": text, "sub": sub, "col": col, "kind": kind, "t": 0.0, "life": life,
 			"pos": Vector2(view.x * 0.5, y), "icon": "", "extra": extra, "count": count}

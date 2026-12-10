@@ -1231,6 +1231,29 @@ func force_zone(idx: int) -> void:
 		_enter_zone(idx)
 
 
+## v1.2: weather that suits each theme (first entry is the most common).
+const ZONE_WEATHER := {
+	"candy": ["", "bubbles", "leaves"], "bubble": ["bubbles", ""], "neon": ["rain", "", "fog"],
+	"ocean": ["bubbles", "", "fog"], "galaxy": ["stardust", ""], "jungle": ["leaves", "fireflies", "rain"],
+	"crystal": ["snow", "stardust"], "sunset": ["leaves", "", "fireflies"], "aurora": ["snow", "stardust"],
+	"lava": ["embers", "fog"],
+}
+
+
+## Zones after the first get a seeded time of day and theme-appropriate weather so long runs keep changing.
+func _zone_atmosphere(z: int, theme: String) -> void:
+	if mode == "adventure" or z <= 0 or background == null:
+		return
+	var rng := RandomNumberGenerator.new()
+	rng.seed = run_seed * 31 + z * 977
+	if background.has_method("set_variant"):
+		var n := int(background.call("variant_count")) if background.has_method("variant_count") else 4
+		background.call("set_variant", (z + rng.randi_range(0, n - 1)) % n)
+	if background.has_method("set_weather"):
+		var opts: Array = ZONE_WEATHER.get(theme, [""])
+		background.call("set_weather", str(opts[rng.randi_range(0, opts.size() - 1)]))
+
+
 func _enter_zone(z: int) -> void:
 	run.zone = z
 	var id := zone_theme(z)
@@ -1243,6 +1266,7 @@ func _enter_zone(z: int) -> void:
 			world.call("set_theme", id)
 		overlay.set_theme(id)
 		Audio.play_music(_music_for(id), 1.6)
+	_zone_atmosphere(z, id)   # v1.2: time of day + weather per zone
 	run.bonus_coins += ZONE_COINS
 	Progress.track("zone", z + 1)
 	hud.zone_banner(z + 1, str(st.get("name", id.capitalize())), col, ZONE_COINS)
