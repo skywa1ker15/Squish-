@@ -37,6 +37,8 @@ func _initialize() -> void:
 	_test_react()
 	_test_danger()
 	_test_idle()
+	_test_size_mult()
+	_test_ghost()
 	_test_perf()
 	print("RESULT: %s (%d failures)" % ["PASS" if fails == 0 else "FAIL", fails])
 	quit(0 if fails == 0 else 1)
@@ -641,3 +643,92 @@ func _measure_frames(n: int, blobs: Array, trail: Node2D) -> Vector3:
 			cnt += 1
 		last = now
 	return Vector3(dc / cnt, pr / cnt, wall / cnt)
+
+
+# ---------------------------------------------------------------- v1.2 power-up hooks
+
+func _mean_spread(b: Node2D) -> float:
+	var m := 0.0
+	for p in b.points:
+		m += p.distance_to(b.center)
+	return m / float(b.points.size())
+
+
+func _test_size_mult() -> void:
+	var b := make_blob(Vector2(360, 640))
+	var cw := world()
+	for i in 30:
+		b.step(1.0 / 60.0, cw)
+	var r0: float = b.radius
+	var s0 := _mean_spread(b)
+	b.set_size_mult(1.6)
+	var peak := 0.0
+	var ok := true
+	for i in 72:
+		b.step(1.0 / 60.0, cw)
+		peak = maxf(peak, b.radius)
+		ok = ok and finite_ok(b)
+	check(ok and absf(b.radius - r0 * 1.6) < r0 * 0.02, "size_mult_radius_settles", "r %.1f -> %.1f (peak %.1f)" % [r0, b.radius, peak])
+	check(peak > r0 * 1.6 and peak < r0 * 1.8, "size_mult_springy_overshoot", "peak x%.2f" % (peak / r0))
+	var s1 := _mean_spread(b)
+	check(absf(s1 / s0 - 1.6) < 0.12, "size_mult_body_matches_radius", "outline spread %.1f -> %.1f (x%.2f)" % [s0, s1, s1 / s0])
+	check(absf(b.get_area() / b.get_rest_area() - 1.0) < 0.25, "size_mult_area_consistent", "area/rest %.2f" % (b.get_area() / b.get_rest_area()))
+	# survives re-init (split / merge / respawn re-init the blob with the base radius)
+	b.init_blob(Vector2(360, 640), r0, "classic", "classic")
+	check(absf(b.radius - r0 * 1.6) < r0 * 0.03, "size_mult_survives_init_blob", "r %.1f" % b.radius)
+	b.set_size_mult(1.0)
+	for i in 90:
+		b.step(1.0 / 60.0, cw)
+	check(absf(b.radius - r0) < 0.3 and absf(_mean_spread(b) - s0) < s0 * 0.08, "size_mult_back_to_normal", "r %.2f spread %.1f" % [b.radius, _mean_spread(b)])
+	# rapid toggling never explodes
+	for i in 60:
+		b.set_size_mult(1.6 if i % 6 < 3 else 1.42, false)
+		b.step(1.0 / 60.0, cw)
+	check(finite_ok(b) and max_spread(b) < r0 * 2.6, "size_mult_toggle_stable", "max spread %.1f" % max_spread(b))
+	b.free()
+
+
+func _run_wall(ghost: bool) -> Node2D:
+	var b := make_blob(Vector2(360, 700))
+	b.set_ghost(ghost)
+	var cw := world()
+	for i in 150:
+		cw.clear()
+		cw.add_solid(Geo.rect(Vector2(360, 420), Vector2(720, 200)))
+		b.set_target(Vector2(360, 220))
+		b.step(1.0 / 60.0, cw)
+	return b
+
+
+func _test_ghost() -> void:
+	var solid := _run_wall(false)
+	check(solid.center.y > 520.0, "ghost_off_blocked_by_wall", "centre y %.1f" % solid.center.y)
+	solid.free()
+	var g := _run_wall(true)
+	check(g.center.y < 320.0 and finite_ok(g), "ghost_passes_through_wall", "centre y %.1f" % g.center.y)
+	check(g.is_ghost(), "ghost_flag")
+	# overlap query used before ghost mode ends
+	var cw := world()
+	cw.add_solid(Geo.rect(Vector2(360, 300), Vector2(720, 200)))
+	var inside := make_blob(Vector2(360, 300))
+	inside.set_ghost(true)
+	inside.step(1.0 / 60.0, cw)
+	check(inside.solid_overlap(cw) > 0.9 and g.solid_overlap(world()) == 0.0, "ghost_solid_overlap_query", "%.2f" % inside.solid_overlap(cw))
+	inside.free()
+	# ghost never leaves the playfield (bounds still apply)
+	var top := 1280.0 * Tuning.TOP_MARGIN_FRAC
+	var ok := true
+	var cw2 := world()
+	for i in 240:
+		var tgt := Vector2(-900.0, -600.0) if i < 120 else Vector2(1800.0, 900.0)
+		cw2.clear()
+		cw2.add_solid(Geo.rect(Vector2(360, 640), Vector2(720, 300)))
+		g.set_target(tgt)
+		g.step(1.0 / 60.0, cw2)
+		for p in g.points:
+			if p.x < -0.5 or p.x > 720.5 or p.y < top - 0.5:
+				ok = false
+	check(ok and finite_ok(g), "ghost_stays_inside_bounds", "centre %s" % str(g.center))
+	g.set_ghost(false)
+	check(not g.is_ghost(), "ghost_off_again")
+	g.free()

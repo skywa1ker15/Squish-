@@ -76,3 +76,11 @@ const FEVER_MAX := 100.0              ## fever meter filled by combos / near mis
 const FEVER_TIME := 6.0               ## fever: smash through hazards, x3 droplets, golden blob
 const ZONE_DISTANCE := 9000.0         ## px of scroll per zone (biome change mid-run)
 const EVENT_INTERVAL := 38.0          ## seconds between random run events (after the first zone)
+
+# --- v1.2 powerups (agent B) ---
+const POWERUP_FIRST := 16.0           ## run seconds before the first power-up bubble can appear
+const POWERUP_INTERVAL_MIN := 25.0    ## seconds between power-up spawns (random in [MIN, MAX])
+const POWERUP_INTERVAL_MAX := 40.0
+const POWERUP_PICK_RADIUS := 40.0     ## bubble collection radius (added to the blob radius)
+const POWERUP_CLEARANCE := 40.0       ## min vertical distance between a bubble and any obstacle band / bounds
+const POWERUP_WARN := 1.5             ## "about to end" warning (seconds left)

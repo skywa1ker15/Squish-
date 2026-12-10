@@ -92,6 +92,7 @@ var squeeze_pop := true                   ## small upward elastic pop when squee
 var floor_y := INF                        ## optional cheap floor plane (screen y), used by previews
 var subdiv := SUBDIV                      ## Catmull-Rom subdivisions per segment (set before init_blob)
 var idle_life := true                     ## idle personality (look around, bounce, yawn, wiggle) when undriven
+var ghost_flicker := false                ## v1.2: ghost visuals flicker (power-up about to end)
 
 # --- simulation state ---
 var _vel := PackedVector2Array()
@@ -165,6 +166,14 @@ var _hop_off := 0.0
 var _shiver := 0.0
 var _wiggle := 0.0
 var _rng := RandomNumberGenerator.new()
+# v1.2 power-up states
+var _base_radius := Tuning.BLOB_RADIUS    ## rest radius before the size multiplier (radius = base * _size_s)
+var _size_mult := 1.0                     ## target size multiplier (set_size_mult)
+var _size_s := 1.0                        ## animated multiplier (springy, slight overshoot)
+var _size_v := 0.0
+var _ghost_mode := false                  ## set_ghost(): ignores solids, translucent shimmer
+var _ghost_s := 0.0
+var _pw_shield := false                   ## set_shield(): power-up shield halo
 
 # --- presentation state ---
 var _base_expr := "idle"
@@ -224,7 +233,8 @@ func _ready() -> void:
 
 
 func init_blob(pos: Vector2, p_radius: float, p_skin: String, p_eyes: String) -> void:
-	radius = maxf(p_radius, 4.0)
+	_base_radius = maxf(p_radius, 4.0)
+	radius = _base_radius * _size_s       # the power-up size multiplier survives split / merge / respawn
 	skin_id = p_skin
 	eye_id = p_eyes
 	skin_data = {}
@@ -361,6 +371,72 @@ func set_danger(d01: float) -> void:
 	_danger = clampf(d01, 0.0, 1.0) if is_finite(d01) else 0.0
 
 
+## v1.2 power-ups: body size multiplier (giant = 1.6). Animated with a springy overshoot; `radius` (used for
+## collisions, pickups and the face) follows the animated size, so the rest shape and its collision outline
+## always agree. Persists across split / merge / respawn until set back to 1.0.
+func set_size_mult(m: float, punch: bool = true) -> void:
+	m = clampf(m, 0.3, 3.0) if is_finite(m) else 1.0
+	if absf(m - _size_mult) < 0.001:
+		return
+	if punch and not dead:
+		_squash(Vector2.UP, 0.2 if m > _size_mult else -0.16)
+		_radial_kick(70.0 if m > _size_mult else -50.0)
+	_size_mult = m
+
+
+func get_size_mult() -> float:
+	return _size_mult
+
+
+## v1.2 power-ups: ghost mode passes through solids (playfield bounds still apply), translucent + shimmer.
+func set_ghost(on: bool) -> void:
+	_ghost_mode = on
+	if not on:
+		ghost_flicker = false
+
+
+func is_ghost() -> bool:
+	return _ghost_mode
+
+
+## v1.2 power-ups: soft shield halo while a shield power-up is held (the bubble FX itself is FxLayer's).
+func set_shield(on: bool) -> void:
+	_pw_shield = on
+
+
+## Fraction (0..1) of perimeter points (and the centre) inside solids of cw -- e.g. before ghost mode ends.
+func solid_overlap(cw: CollisionWorld) -> float:
+	if cw == null or cw.solids.is_empty():
+		return 0.0
+	var inside := 0
+	var n := point_count
+	for i in n + 1:
+		var p := center if i == n else points[i]
+		for s in cw.solids:
+			if (s.rect as Rect2).has_point(p) and Geo.sdf(p, s.shape) < 0.0:
+				inside += 1
+				break
+	return float(inside) / float(n + 1)
+
+
+## Springy size animation (radius = base radius * animated multiplier). Only touches `radius` while a multiplier
+## is set or still settling, so callers that set `radius` directly keep working.
+func _update_size(dt: float) -> void:
+	if _size_mult == 1.0 and _size_s == 1.0 and _size_v == 0.0:
+		return
+	var w := 13.0
+	var k := clampi(ceili(dt * 120.0), 1, 6)
+	var h := dt / float(k)
+	for i in k:
+		_size_v += ((_size_mult - _size_s) * w * w - _size_v * 2.0 * 0.42 * w) * h
+		_size_s += _size_v * h
+	if absf(_size_s - _size_mult) < 0.0015 and absf(_size_v) < 0.01:
+		_size_s = _size_mult
+		_size_v = 0.0
+	_size_s = clampf(_size_s, 0.2, 3.5)
+	radius = _base_radius * _size_s
+
+
 # ---------------------------------------------------------------- simulation
 
 func _alloc() -> void:
@@ -407,6 +483,8 @@ func step(dt: float, cw: CollisionWorld) -> void:
 	if substeps > 0:
 		n = clampi(ceili(dt * 115.0 - 0.01), substeps, 6)
 	var h := dt / float(n)
+	_update_size(dt)
+	_ghost_s = move_toward(_ghost_s, 1.0 if (_ghost_mode and not dead) else 0.0, dt * 5.0)
 	_personality(dt, n, h)
 	_update_rest(dt)
 
@@ -673,10 +751,11 @@ func _gather(cw: CollisionWorld, dt: float) -> void:
 		mn = mn.min(p)
 		mx = mx.max(p)
 	var box := Rect2(mn, mx - mn).grow(velocity.length() * dt + radius * 0.6 + 12.0)
-	for s in cw.solids:
-		var r: Rect2 = s.rect
-		if r.intersects(box):
-			_near.append(s)
+	if not _ghost_mode:
+		for s in cw.solids:
+			var r: Rect2 = s.rect
+			if r.intersects(box):
+				_near.append(s)
 	if not cw.fields.is_empty():
 		for i in n:
 			_ext[i] = cw.field_force(points[i])
@@ -1303,7 +1382,7 @@ func _process(delta: float) -> void:
 			_expr_timer = 0.0
 			expression = _base_expr
 	_flash = maxf(0.0, _flash - delta * 5.0)
-	_shield = move_toward(_shield, 1.0 if (in_safe_zone and not dead) else 0.0, delta * 4.0)
+	_shield = move_toward(_shield, 1.0 if ((in_safe_zone or _pw_shield) and not dead) else 0.0, delta * 4.0)
 	if not is_visible_in_tree():
 		return
 
@@ -1318,6 +1397,10 @@ func _process(delta: float) -> void:
 	_mat.set_shader_parameter("shield", _shield)
 	_mat.set_shader_parameter("alpha_mul", a)
 	_mat.set_shader_parameter("fever", _fever_s)
+	var gh := _ghost_s
+	if ghost_flicker and gh > 0.0:
+		gh *= 0.35 + 0.65 * float(fmod(_anim_time, 0.22) < 0.13)
+	_mat.set_shader_parameter("ghost", gh)
 	var ch := _charge_s if not dead else 0.0
 	_mat.set_shader_parameter("charge", ch)
 	_body.modulate.a = flick
@@ -1513,7 +1596,8 @@ func _draw_body() -> void:
 		_glow_live = false
 	if _shield > 0.0:
 		var sp := 0.9 + 0.1 * sin(_anim_time * 5.0)
-		_soft_ring(_v_shield, c, Vector2.ZERO, r * 0.1, r * 0.75 * sp, Color(0.6, 1.0, 0.92, 0.45 * _shield))
+		var shc := Color(0.55, 0.82, 1.0, 0.55 * _shield) if _pw_shield else Color(0.6, 1.0, 0.92, 0.45 * _shield)
+		_soft_ring(_v_shield, c, Vector2.ZERO, r * 0.1, r * 0.75 * sp, shc)
 		_shield_live = true
 	elif _shield_live:
 		_collapse(_v_shield, 2 * k + 1, c)

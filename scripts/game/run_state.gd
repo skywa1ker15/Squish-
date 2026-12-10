@@ -64,6 +64,10 @@ var zone := 0                   ## 0-based zone index reached
 var events := 0
 var clutches := 0
 var bonus_coins := 0
+# --- v1.2 powerups
+var pw_mult := 1.0              ## "double" power-up: x2 score gains (bonus, distance, droplets) + droplet energy/coins
+var powerups := 0               ## power-ups collected this run
+var goals_done := 0             ## in-run micro goals completed
 
 
 func configure(p_mode: String, p_theme: String, p_modifier: String, p_seed: int) -> void:
@@ -108,7 +112,7 @@ func streak_mult() -> float:
 
 ## Multiplier applied to every bonus / droplet gain (streak x event boost).
 func gain_mult() -> float:
-	return streak_mult() * score_boost
+	return streak_mult() * score_boost * pw_mult
 
 
 ## Adds fever charge (ignored while fever runs). Returns true when the meter just became full.
@@ -209,9 +213,9 @@ func add_droplet(kind: String, split: bool) -> Dictionary:
 	var mult := multiplier()
 	var pts := float(Tuning.DROPLET_SCORE.get(kind, 10)) * mult * gain * gain_mult()
 	drop_points += pts
-	var e := float(Tuning.DROPLET_ENERGY.get(kind, 4.0)) * gain
+	var e := float(Tuning.DROPLET_ENERGY.get(kind, 4.0)) * gain * pw_mult
 	energy = minf(Tuning.ENERGY_MAX, energy + e)
-	coins_f += float(Tuning.DROPLET_COINS.get(kind, 0.2))
+	coins_f += float(Tuning.DROPLET_COINS.get(kind, 0.2)) * pw_mult
 	droplets += 1
 	var healed := false
 	match kind:
@@ -320,5 +324,5 @@ func to_run_dict() -> Dictionary:
 		"best_combo": best_combo, "splits": splits, "hits": hits, "distance": distance,
 		"coins": coins_earned(), "theme": theme, "death_cause": death_cause, "daily_objective_met": false,
 		"near_misses": near_misses, "dashes": dashes, "smashes": smashes, "perfects": perfects, "fevers": fevers,
-		"zones": zone + 1, "events": events, "clutches": clutches,
+		"zones": zone + 1, "events": events, "clutches": clutches, "powerups": powerups, "goals": goals_done,
 	}

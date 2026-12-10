@@ -14,6 +14,7 @@ uniform float time_offset = 0.0;
 uniform float alpha_mul : hint_range(0.0, 1.0) = 1.0;
 uniform float fever : hint_range(0.0, 1.0) = 0.0;     // golden glossy shimmer
 uniform float charge : hint_range(0.0, 1.0) = 0.0;    // dash charge: glowing core
+uniform float ghost : hint_range(0.0, 1.0) = 0.0;     // v1.2 ghost power-up: translucent spirit + shimmer
 uniform vec4 core_color : source_color = vec4(1.0, 0.85, 0.93, 1.0);
 // The blob submits ONE triangle array: jelly vertices carry the material-frame UV (0..1); every other vertex
 // (shadow, outline, face, sparkles) carries an atlas UV offset by +2 in x and is drawn as texture * vertex colour.
@@ -207,7 +208,7 @@ vec3 skin_albedo(vec2 q, float t, inout vec3 emis) {
 void fragment() {
 	if (UV.x > 1.5) {
 		vec4 tc = texture(TEXTURE, UV - vec2(2.0, 0.0));
-		COLOR = vec4(vcol.rgb * tc.rgb, vcol.a * tc.a * alpha_mul);
+		COLOR = vec4(vcol.rgb * tc.rgb, vcol.a * tc.a * alpha_mul * (1.0 - 0.3 * ghost));
 	} else {
 	vec2 p = UV * 2.0 - 1.0;
 	float r2 = clamp(dot(p, p), 0.0, 1.0);
@@ -271,6 +272,16 @@ void fragment() {
 	col = mix(col, col + vec3(0.18, 0.4, 0.36) * (0.4 + 0.6 * rim), shield * 0.5);
 	col = mix(col, vec3(1.0), flash);
 	float a = 1.0 - translucency * 0.18 * core;
+	if (ghost > 0.0) {
+		// spirit tint, drifting interference bands and a bright fresnel rim; the core turns see-through
+		float lum = dot(col, vec3(0.299, 0.587, 0.114));
+		col = mix(col, mix(vec3(lum), vec3(0.8, 0.88, 1.0), 0.6) * 1.12, ghost * 0.55);
+		float sh = sin(p.y * 9.0 - t * 6.5 + sin(p.x * 3.1 + t * 1.7) * 1.4);
+		float shimmer = smoothstep(0.55, 1.0, sh);
+		float fres = smoothstep(0.5, 1.0, r);
+		col += vec3(0.72, 0.88, 1.0) * (shimmer * 0.22 + fres * 0.4) * ghost;
+		a *= mix(1.0, 0.34 + 0.42 * fres + 0.16 * shimmer, ghost);
+	}
 	COLOR = vec4(col, a * alpha_mul * vcol.a);
 	}
 }
