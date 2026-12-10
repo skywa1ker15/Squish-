@@ -7,6 +7,9 @@ extends Node2D
 ## Draw-call budget: every shape is a sprite from ONE baked atlas texture, so this node (normal blend:
 ## splats, particles, rings) is one batch, the additive "Glow" child is one batch and the "Text" child
 ## (font texture) is one more. Tuning.quality: 0 = ~40 % particles and no glow pass, 1 = ~70 %.
+## Per-frame effects (fever_aura, shield_bubble, magnet_field, ghost_trail) follow the slot pattern: the k-th
+## call in a frame drives slot k (one per blob), only a few numbers are stored (no allocation), they are drawn
+## from state and fade out by themselves ~0.15 s after the calls stop. coin_fly() uses its own dense pool.
 
 const U := preload("res://scripts/fx/fx_util.gd")
 const B := preload("res://scripts/fx/atlas_baker.gd")
@@ -16,12 +19,16 @@ const MAX_RINGS := 28
 const MAX_SPLATS := 22
 const MAX_TEXTS := 18
 const MAX_AURAS := 3       ## fever_aura() slots (one per blob; the k-th call in a frame -> slot k)
+const MAX_SLOTS := 3       ## shield_bubble / magnet_field / ghost_trail slots (same pattern)
+const GHOST_N := 7         ## ghost_trail echoes per slot
+const MAX_COINS := 48
 
-enum { K_CIRCLE, K_STAR, K_GOO, K_SPARK, K_HEART, K_CONFETTI, K_BUBBLE, K_SQUARE, K_SPARKLE, K_STREAK, K_CHUNK }
+enum { K_CIRCLE, K_STAR, K_GOO, K_SPARK, K_HEART, K_CONFETTI, K_BUBBLE, K_SQUARE, K_SPARKLE, K_STREAK, K_CHUNK,
+	K_FLARE, K_RAY, K_SMOKE, K_COIN }
 const KIND_IDS := {
 	"circle": K_CIRCLE, "star": K_STAR, "goo": K_GOO, "spark": K_SPARK, "heart": K_HEART,
 	"confetti": K_CONFETTI, "bubble": K_BUBBLE, "square": K_SQUARE, "sparkle": K_SPARKLE,
-	"streak": K_STREAK, "chunk": K_CHUNK,
+	"streak": K_STREAK, "chunk": K_CHUNK, "flare": K_FLARE, "ray": K_RAY, "smoke": K_SMOKE, "coin": K_COIN,
 }
 # flags
 const F_GLOW := 1          ## soft additive halo
@@ -30,10 +37,17 @@ const F_SWAY := 4          ## sideways sine sway (hearts, bubbles)
 const F_POP_END := 8       ## spawn a tiny ring when it dies (bubbles)
 const F_TWINKLE := 16      ## flickering alpha
 const F_KEEP := 32         ## never culled by the quality scaler (single key particles: flashes)
+const F_GLOW_ONLY := 64    ## drawn only by the additive pass (soft flashes, flares, light rays)
+const F_GROW := 128        ## grows over its life instead of shrinking (smoke puffs, rays)
 
 const FESTIVE := [Color("ff6fa8"), Color("ffd23f"), Color("3fd8b4"), Color("5ab8ff"), Color("a27bff"), Color("ff8a65")]
 const GOLD := Color("ffd23f")
 const GOLD_LIGHT := Color("fff1a8")
+const SHIELD_COL := Color("8ff0ff")
+const MAGNET_A := Color("ff5f9e")
+const MAGNET_B := Color("6fe2ff")
+
+signal coin_arrived(pos: Vector2)
 
 ## Screen bounds used to keep floating text readable.
 var bounds := Rect2(0, 0, 720, 1280)
@@ -53,6 +67,7 @@ var _kind := PackedInt32Array()
 var _flags := PackedInt32Array()
 var _head := 0
 var _alive := 0
+var _last_slot := -1      # slot written by the last _emit (-1: culled by the quality scaler)
 var _emit_ctr := 0
 
 var _rings: Array = []      # {p, c, r0, r1, w, life, max, delay, rot, sq}
@@ -69,6 +84,40 @@ var _aura_emit := PackedFloat32Array()
 var _aura_calls := 0                     # fever_aura() calls since the last _process
 var _aura_a := 0.0                       # max fade over all slots (0 = no aura drawn)
 var _smash_heat := 0.0                   # recent smash() rate: rapid fever smashing gets lighter debris
+
+# shield_bubble / magnet_field / ghost_trail slots (state only, drawn every frame while fading)
+var _sh_pos := PackedVector2Array()
+var _sh_r := PackedFloat32Array()
+var _sh_str := PackedFloat32Array()
+var _sh_ttl := PackedFloat32Array()
+var _sh_al := PackedFloat32Array()
+var _sh_calls := 0
+var _mg_pos := PackedVector2Array()
+var _mg_r := PackedFloat32Array()
+var _mg_ttl := PackedFloat32Array()
+var _mg_al := PackedFloat32Array()
+var _mg_calls := 0
+var _gh_pos := PackedVector2Array()
+var _gh_col := PackedColorArray()
+var _gh_rad := PackedFloat32Array()
+var _gh_ttl := PackedFloat32Array()
+var _gh_al := PackedFloat32Array()
+var _gh_acc := PackedFloat32Array()
+var _gh_hist := PackedVector2Array()     # MAX_SLOTS * GHOST_N ring buffers of past positions
+var _gh_head := PackedInt32Array()
+var _gh_fill := PackedInt32Array()
+var _gh_calls := 0
+var _slots_a := 0.0                      # max fade over all shield / magnet / ghost slots
+
+# coin_fly pool (dense, swap-remove)
+var _cn := 0
+var _cn_p0 := PackedVector2Array()
+var _cn_p1 := PackedVector2Array()
+var _cn_p2 := PackedVector2Array()
+var _cn_t := PackedFloat32Array()
+var _cn_dur := PackedFloat32Array()
+var _cn_delay := PackedFloat32Array()
+var _cn_spin := PackedFloat32Array()
 
 var _rng := RandomNumberGenerator.new()
 var _glow: Node2D
@@ -102,6 +151,34 @@ func _init() -> void:
 	_aura_al.fill(0.0)
 	_aura_emit.fill(0.0)
 	_aura_pos.resize(MAX_AURAS)
+	# (packed arrays are value types: resize each member directly)
+	_sh_r = _zeros(MAX_SLOTS)
+	_sh_str = _zeros(MAX_SLOTS)
+	_sh_ttl = _zeros(MAX_SLOTS)
+	_sh_al = _zeros(MAX_SLOTS)
+	_mg_r = _zeros(MAX_SLOTS)
+	_mg_ttl = _zeros(MAX_SLOTS)
+	_mg_al = _zeros(MAX_SLOTS)
+	_gh_rad = _zeros(MAX_SLOTS)
+	_gh_ttl = _zeros(MAX_SLOTS)
+	_gh_al = _zeros(MAX_SLOTS)
+	_gh_acc = _zeros(MAX_SLOTS)
+	_sh_pos.resize(MAX_SLOTS)
+	_mg_pos.resize(MAX_SLOTS)
+	_gh_pos.resize(MAX_SLOTS)
+	_gh_col.resize(MAX_SLOTS)
+	_gh_hist.resize(MAX_SLOTS * GHOST_N)
+	_gh_head.resize(MAX_SLOTS)
+	_gh_fill.resize(MAX_SLOTS)
+	_gh_head.fill(0)
+	_gh_fill.fill(0)
+	_cn_p0.resize(MAX_COINS)
+	_cn_p1.resize(MAX_COINS)
+	_cn_p2.resize(MAX_COINS)
+	_cn_t = _zeros(MAX_COINS)
+	_cn_dur = _zeros(MAX_COINS)
+	_cn_delay = _zeros(MAX_COINS)
+	_cn_spin = _zeros(MAX_COINS)
 	_glow = Node2D.new()
 	_glow.name = "Glow"
 	_glow.material = U.add_material()
@@ -111,6 +188,13 @@ func _init() -> void:
 	_text.name = "Text"
 	_text.draw.connect(_draw_text)
 	add_child(_text)
+
+
+static func _zeros(n: int) -> PackedFloat32Array:
+	var a := PackedFloat32Array()
+	a.resize(n)
+	a.fill(0.0)
+	return a
 
 
 func _ready() -> void:
@@ -154,6 +238,13 @@ func splash(pos: Vector2, normal: Vector2, color: Color, amount: float = 1.0) ->
 		var c := color.lightened(_rng.randf_range(-0.08, 0.2))
 		_emit(pos + n * 4.0, Vector2(cos(a), sin(a)) * sp, K_GOO, c, _rng.randf_range(4.5, 9.0) * (0.8 + 0.25 * amt), _rng.randf_range(0.45, 0.75), 980.0, 1.2, 0)
 	_add_splat(pos + n * 2.0, n, color, 0.7 + 0.35 * amt, 0.0)
+	# impact frame: soft flash + crisp ring; hard hits add hot sparks along the surface normal
+	_emit(pos, Vector2.ZERO, K_CIRCLE, Color(1, 1, 1, 0.35 + 0.2 * minf(amt, 2.0)), 18.0 + 22.0 * amt, 0.11, 0.0, 0.0, F_GLOW | F_GLOW_ONLY | F_KEEP)
+	_add_ring(pos + n * 4.0, Color(color.lightened(0.55), 0.85), 8.0, 36.0 + 34.0 * minf(amt, 2.0), 4.0 + 2.0 * minf(amt, 2.0), 0.24, 0.0, n.angle() + PI * 0.5, 0.55)
+	if amt >= 0.9:
+		for i in int(3 + 2 * amt):
+			var a3 := n.angle() + _rng.randf_range(-0.9, 0.9)
+			_emit(pos + n * 6.0, Vector2(cos(a3), sin(a3)) * _rng.randf_range(420.0, 720.0), K_SPARK, Color.WHITE if i % 2 == 0 else color.lightened(0.6), _rng.randf_range(3.0, 4.5), _rng.randf_range(0.2, 0.3), 700.0, 2.5, F_GLOW)
 	# tiny sheen droplets
 	for i in int(3 + 2 * amt):
 		var a2 := n.angle() + _rng.randf_range(-0.7, 0.7)
@@ -177,6 +268,10 @@ func float_text(pos: Vector2, text: String, color: Color = Color.WHITE, size: in
 func collect_effect(effect_id: String, pos: Vector2, color: Color, rare: bool = false) -> void:
 	var c := GOLD if rare else color
 	var m := 1.6 if rare else 1.0
+	# shared base: soft pop flash, tiny crisp ring, a glint -> every effect reads as a clean "pick"
+	_emit(pos, Vector2.ZERO, K_CIRCLE, Color(c.lightened(0.6), 0.75), 24.0 * m, 0.13, 0.0, 0.0, F_GLOW | F_GLOW_ONLY | F_KEEP)
+	_emit(pos, Vector2.ZERO, K_FLARE, Color(1, 1, 1, 0.9), 26.0 * m, 0.22, 0.0, 0.0, F_GLOW_ONLY | F_KEEP)
+	_add_ring(pos, Color(1, 1, 1, 0.9), 5.0, 30.0 * m, 3.0, 0.2, 0.0)
 	match effect_id:
 		"confetti":
 			_fx_confetti(pos, c, m)
@@ -191,7 +286,9 @@ func collect_effect(effect_id: String, pos: Vector2, color: Color, rare: bool = 
 		_:
 			_fx_pop(pos, c, m)
 	if rare:
-		# golden flourish shared by every effect
+		# golden flourish shared by every effect: flare, light rays, double ring, twinkling sparkles
+		_emit(pos, Vector2.ZERO, K_FLARE, Color(GOLD_LIGHT, 1.0), 84.0, 0.42, 0.0, 0.0, F_GLOW_ONLY | F_KEEP)
+		_rays(pos, GOLD_LIGHT, 6, 90.0, 0.45, _rng.randf() * TAU)
 		_add_ring(pos, GOLD_LIGHT, 20.0, 120.0, 8.0, 0.5, 0.0)
 		_add_ring(pos, GOLD, 10.0, 80.0, 5.0, 0.45, 0.08)
 		for i in 8:
@@ -214,6 +311,12 @@ func celebrate(pos: Vector2, level: int = 1) -> void:
 		var a2 := _rng.randf() * TAU
 		_emit(pos, Vector2(cos(a2), sin(a2)) * _rng.randf_range(80.0, 220.0), K_SPARKLE, Color.WHITE, _rng.randf_range(8.0, 14.0), _rng.randf_range(0.5, 0.8), 0.0, 2.0, F_GLOW | F_TWINKLE)
 	_emit(pos, Vector2.ZERO, K_CIRCLE, Color(1, 1, 0.9, 0.7), 50.0 + 10.0 * lvl, 0.2, 0.0, 0.0, F_GLOW | F_KEEP)
+	_emit(pos, Vector2.ZERO, K_FLARE, Color(1, 1, 0.9, 1.0), 110.0 + 30.0 * lvl, 0.45, 0.0, 0.0, F_GLOW_ONLY | F_KEEP)
+	_rays(pos, GOLD_LIGHT, 6 + 2 * lvl, 160.0 + 50.0 * lvl, 0.6, _rng.randf() * TAU)
+	var sb := _rng.randf() * TAU
+	for i in 8:
+		var a3 := sb + TAU * float(i) / 8.0
+		_emit(pos + Vector2(cos(a3), sin(a3)) * 30.0, Vector2(cos(a3), sin(a3)) * _rng.randf_range(900.0, 1200.0), K_STREAK, Color.WHITE, _rng.randf_range(4.0, 5.5), _rng.randf_range(0.16, 0.22), 0.0, 6.0, F_GLOW)
 	if lvl >= 2:
 		_confetti_cone(pos, 26 + 8 * lvl, 560.0, -PI * 0.5, 1.25)
 		_add_ring(pos, Color("3fd8b4"), 40.0, 200.0 + 30.0 * lvl, 6.0, 0.6, 0.16)
@@ -231,6 +334,11 @@ func celebrate(pos: Vector2, level: int = 1) -> void:
 
 func death_explosion(pos: Vector2, color: Color, color2: Color) -> void:
 	_emit(pos, Vector2.ZERO, K_CIRCLE, Color(1, 1, 1, 0.9), 90.0, 0.22, 0.0, 0.0, F_GLOW | F_KEEP)
+	_emit(pos, Vector2.ZERO, K_FLARE, Color(color.lightened(0.7), 1.0), 200.0, 0.5, 0.0, 0.0, F_GLOW_ONLY | F_KEEP)
+	for i in 6:
+		var a0 := TAU * float(i) / 6.0 + _rng.randf_range(-0.3, 0.3)
+		_emit(pos + Vector2(cos(a0), sin(a0)) * 20.0, Vector2(cos(a0), sin(a0)) * _rng.randf_range(60.0, 140.0), K_SMOKE, Color(color.lerp(color2, 0.5).darkened(0.2), 0.42), _rng.randf_range(26.0, 40.0), _rng.randf_range(0.8, 1.1), -40.0, 1.8, F_GROW)
+	_queue(0.2, _crackle.bind(pos + Vector2(0, -30), color2.lightened(0.3)))
 	_add_ring(pos, Color.WHITE, 30.0, 240.0, 12.0, 0.5, 0.0)
 	_add_ring(pos, color.lightened(0.3), 20.0, 190.0, 10.0, 0.55, 0.07)
 	_add_ring(pos, color2.lightened(0.2), 10.0, 140.0, 8.0, 0.6, 0.15)
@@ -263,6 +371,7 @@ func near_miss(pos: Vector2) -> void:
 		var a2 := _rng.randf() * TAU
 		_emit(pos + Vector2(cos(a2), sin(a2)) * _rng.randf_range(20.0, 46.0), Vector2(0, -40), K_SPARKLE, Color.WHITE, _rng.randf_range(10.0, 15.0), _rng.randf_range(0.3, 0.42), 0.0, 1.0, F_GLOW | F_POP | F_KEEP)
 	_emit(pos, Vector2.ZERO, K_CIRCLE, Color(0.85, 1.0, 1.0, 0.5), 30.0, 0.1, 0.0, 0.0, F_GLOW | F_KEEP)
+	_emit(pos, Vector2.ZERO, K_FLARE, Color(0.85, 1.0, 1.0, 0.9), 48.0, 0.2, 0.0, 0.0, F_GLOW_ONLY | F_KEEP)
 
 
 ## Squish dash launch: directional shockwave, speed lines + goo spray behind, flash at the origin.
@@ -281,6 +390,12 @@ func dash_burst(pos: Vector2, dir: Vector2, color: Color) -> void:
 		var a2 := back.angle() + _rng.randf_range(-0.8, 0.8)
 		_emit(pos + back * 10.0, Vector2(cos(a2), sin(a2)) * _rng.randf_range(220.0, 520.0), K_GOO, color.lightened(_rng.randf_range(-0.05, 0.25)), _rng.randf_range(4.5, 8.5), _rng.randf_range(0.35, 0.55), 700.0, 2.0, 0)
 	_emit(pos, Vector2.ZERO, K_CIRCLE, Color(1, 1, 1, 0.75), 46.0, 0.12, 0.0, 0.0, F_GLOW | F_KEEP)
+	# afterburn: three soft light rays fanning out behind the blob
+	for i in 3:
+		_emit(pos, Vector2.ZERO, K_RAY, Color(color.lightened(0.5), 0.6), _rng.randf_range(110.0, 150.0), 0.24, 0.0, 0.0, F_GLOW_ONLY | F_GROW | F_KEEP)
+		if _last_slot >= 0:
+			_rot[_last_slot] = back.angle() + (float(i) - 1.0) * 0.32
+			_spin[_last_slot] = 0.0
 
 
 ## Breakable / fever smash: impact frame (white flash + radial impact lines), double shockwave, debris.
@@ -290,6 +405,8 @@ func smash(pos: Vector2, color: Color) -> void:
 	var lite := _smash_heat > 2.5
 	var tiny := _smash_heat > 6.0
 	_emit(pos, Vector2.ZERO, K_CIRCLE, Color(1, 1, 1, 1.0), 70.0, 0.09, 0.0, 0.0, F_GLOW | F_KEEP)
+	if not tiny:
+		_emit(pos, Vector2.ZERO, K_FLARE, Color(color.lightened(0.6), 1.0), 96.0 if not lite else 64.0, 0.22, 0.0, 0.0, F_GLOW_ONLY | F_KEEP)
 	_add_ring(pos, Color.WHITE, 24.0, 118.0, 14.0, 0.26, 0.0)
 	if not lite:
 		_add_ring(pos, color.lightened(0.3), 16.0, 165.0, 8.0, 0.4, 0.06)
@@ -313,6 +430,7 @@ func zone_transition(color: Color) -> void:
 	var c := bounds.get_center()
 	_add_ring(c, Color(color.lightened(0.5), 0.9), 40.0, bounds.size.y * 0.55, 14.0, 0.8, 0.0)
 	_add_ring(c, Color(1, 1, 1, 0.7), 20.0, bounds.size.y * 0.4, 8.0, 0.7, 0.12)
+	_emit(c, Vector2.ZERO, K_FLARE, Color(color.lightened(0.6), 0.7), 320.0, 0.6, 0.0, 0.0, F_GLOW_ONLY | F_KEEP)
 	var rows := 9
 	for r in rows:
 		_queue(0.05 * float(r), _zone_row.bind(color, float(r) / float(rows - 1)))
@@ -341,6 +459,225 @@ func fever_aura(pos: Vector2, radius: float) -> void:
 	_aura_ttl[k] = 0.15
 
 
+## Shield bubble around a blob. Per frame, per blob (slot pattern). strength 0..1 (e.g. remaining hits):
+## low strength flickers and thins the bubble. Hex-lattice fresnel bubble that wobbles like jelly.
+func shield_bubble(pos: Vector2, radius: float, strength: float = 1.0) -> void:
+	var k := _sh_calls
+	if k >= MAX_SLOTS:
+		return
+	_sh_calls = k + 1
+	_sh_pos[k] = pos
+	_sh_r[k] = radius
+	_sh_str[k] = clampf(strength, 0.0, 1.0)
+	_sh_ttl[k] = 0.15
+
+
+## Magnet field around a blob. Per frame (slot pattern): contracting rings + inward-flowing field lines.
+func magnet_field(pos: Vector2, radius: float) -> void:
+	var k := _mg_calls
+	if k >= MAX_SLOTS:
+		return
+	_mg_calls = k + 1
+	_mg_pos[k] = pos
+	_mg_r[k] = radius
+	_mg_ttl[k] = 0.15
+
+
+## Ghost after-images behind a blob. Per frame (slot pattern): the position is sampled into a small ring
+## buffer every 35 ms and GHOST_N translucent echoes are drawn. radius = blob radius (optional).
+func ghost_trail(pos: Vector2, color: Color, radius: float = 40.0) -> void:
+	var k := _gh_calls
+	if k >= MAX_SLOTS:
+		return
+	_gh_calls = k + 1
+	if _gh_ttl[k] <= 0.0 and _gh_al[k] <= 0.0:
+		# fresh start: no stale echoes from an older ghost phase
+		_gh_fill[k] = 0
+	_gh_pos[k] = pos
+	_gh_col[k] = color
+	_gh_rad[k] = radius
+	_gh_ttl[k] = 0.15
+
+
+## Power-up collected: white flash + flare, double shockwave in the power-up colour, rising sparkles.
+func powerup_pickup(pos: Vector2, color: Color) -> void:
+	var c := color.lightened(0.15)
+	_emit(pos, Vector2.ZERO, K_CIRCLE, Color(1, 1, 1, 0.9), 64.0, 0.16, 0.0, 0.0, F_GLOW | F_GLOW_ONLY | F_KEEP)
+	_emit(pos, Vector2.ZERO, K_FLARE, Color(c.lightened(0.5), 1.0), 92.0, 0.4, 0.0, 0.0, F_GLOW_ONLY | F_KEEP)
+	_add_ring(pos, Color(1, 1, 1, 0.95), 16.0, 104.0, 10.0, 0.3, 0.0)
+	_add_ring(pos, Color(c, 0.9), 10.0, 156.0, 6.0, 0.45, 0.07)
+	var n := 12
+	for i in n:
+		var a := TAU * float(i) / float(n) + _rng.randf_range(-0.12, 0.12)
+		_emit(pos, Vector2(cos(a), sin(a)) * _rng.randf_range(240.0, 360.0), K_SPARKLE, Color.WHITE if i % 3 == 0 else c.lightened(0.3), _rng.randf_range(8.0, 12.0), _rng.randf_range(0.4, 0.55), 0.0, 3.2, F_GLOW)
+	for i in 6:
+		_emit(pos + Vector2(_rng.randf_range(-40.0, 40.0), _rng.randf_range(-10.0, 20.0)), Vector2(_rng.randf_range(-20.0, 20.0), -_rng.randf_range(120.0, 220.0)), K_STAR, c.lightened(0.45), _rng.randf_range(7.0, 10.0), _rng.randf_range(0.55, 0.8), 0.0, 1.4, F_GLOW | F_POP | F_TWINKLE)
+
+
+## Giant power-up stomp / landing: flat ground shockwave, dust rolling sideways, debris hop.
+func giant_stomp(pos: Vector2) -> void:
+	var dust := Color("f4e6d0")
+	_emit(pos, Vector2.ZERO, K_CIRCLE, Color(1, 1, 1, 0.7), 80.0, 0.12, 0.0, 0.0, F_GLOW | F_GLOW_ONLY | F_KEEP)
+	_add_ring(pos, Color(1, 1, 1, 0.95), 30.0, 230.0, 14.0, 0.42, 0.0, 0.0, 0.32)
+	_add_ring(pos, Color(dust, 0.75), 20.0, 300.0, 8.0, 0.55, 0.08, 0.0, 0.3)
+	for side in [-1.0, 1.0]:
+		for i in 5:
+			var v := Vector2(side * _rng.randf_range(160.0, 420.0), -_rng.randf_range(10.0, 70.0))
+			_emit(pos + Vector2(side * _rng.randf_range(10.0, 50.0), _rng.randf_range(-6.0, 10.0)), v, K_SMOKE, Color(dust, _rng.randf_range(0.45, 0.7)), _rng.randf_range(20.0, 34.0), _rng.randf_range(0.55, 0.85), -40.0, 2.6, F_GROW)
+	for i in 8:
+		var a := -PI * 0.5 + _rng.randf_range(-1.0, 1.0)
+		_emit(pos, Vector2(cos(a), sin(a)) * _rng.randf_range(260.0, 520.0), K_CHUNK, dust.darkened(_rng.randf_range(0.05, 0.3)), _rng.randf_range(5.0, 10.0), _rng.randf_range(0.55, 0.8), 1500.0, 0.6, F_POP)
+	for i in 6:
+		var side2 := -1.0 if i % 2 == 0 else 1.0
+		_emit(pos + Vector2(side2 * 30.0, 0.0), Vector2(side2 * _rng.randf_range(700.0, 1000.0), _rng.randf_range(-40.0, 10.0)), K_STREAK, Color.WHITE, _rng.randf_range(3.5, 5.0), _rng.randf_range(0.16, 0.24), 0.0, 6.0, F_GLOW)
+
+
+## Star earned (adventure): a big golden star pops with light rays, rings and twinkling mini stars.
+func star_burst(pos: Vector2, color: Color = GOLD) -> void:
+	var c := color
+	_emit(pos, Vector2.ZERO, K_CIRCLE, Color(1, 1, 0.9, 0.85), 70.0, 0.18, 0.0, 0.0, F_GLOW | F_GLOW_ONLY | F_KEEP)
+	_emit(pos, Vector2.ZERO, K_STAR, c.lightened(0.15), 44.0, 0.75, 0.0, 0.0, F_GLOW | F_POP | F_KEEP)
+	_emit(pos, Vector2.ZERO, K_FLARE, Color(GOLD_LIGHT, 1.0), 120.0, 0.5, 0.0, 0.0, F_GLOW_ONLY | F_KEEP)
+	_rays(pos, c.lightened(0.4), 10, 150.0, 0.6, _rng.randf() * TAU)
+	_add_ring(pos, Color(1, 1, 1, 0.95), 20.0, 120.0, 10.0, 0.35, 0.0)
+	_add_ring(pos, Color(c, 0.85), 12.0, 170.0, 6.0, 0.5, 0.08)
+	var n := 14
+	for i in n:
+		var a := TAU * float(i) / float(n) + _rng.randf_range(-0.1, 0.1)
+		var col := c.lightened(0.2) if i % 2 == 0 else Color.WHITE
+		_emit(pos, Vector2(cos(a), sin(a)) * _rng.randf_range(260.0, 400.0), K_STAR, col, _rng.randf_range(8.0, 12.0), _rng.randf_range(0.5, 0.75), 300.0, 2.4, F_GLOW | F_POP)
+	for i in 6:
+		var a2 := _rng.randf() * TAU
+		_emit(pos + Vector2(cos(a2), sin(a2)) * _rng.randf_range(30.0, 70.0), Vector2(0, -30), K_SPARKLE, Color.WHITE, _rng.randf_range(9.0, 14.0), _rng.randf_range(0.5, 0.8), 0.0, 1.0, F_GLOW | F_TWINKLE | F_POP)
+
+
+## Finish line crossed at screen y: a light seam zips across, rings pop left -> right, confetti cannons fire
+## from both screen edges.
+func finish_line_burst(y: float) -> void:
+	var x0 := bounds.position.x
+	var w := bounds.size.x
+	var mid := Vector2(x0 + w * 0.5, y)
+	_emit(mid, Vector2.ZERO, K_CIRCLE, Color(1, 1, 1, 0.8), 90.0, 0.16, 0.0, 0.0, F_GLOW | F_GLOW_ONLY | F_KEEP)
+	# light seam zipping out to both edges
+	for i in 8:
+		var dir := -1.0 if i % 2 == 0 else 1.0
+		var x := mid.x + dir * float(i / 2) * w * 0.08
+		_emit(Vector2(x, y + _rng.randf_range(-3.0, 3.0)), Vector2(dir * _rng.randf_range(1700.0, 2300.0), 0.0), K_STREAK, Color.WHITE if i < 4 else GOLD_LIGHT, _rng.randf_range(5.0, 7.0), _rng.randf_range(0.3, 0.42), 0.0, 0.0, F_GLOW | F_KEEP)
+	for i in 5:
+		var x := x0 + w * (0.1 + 0.2 * float(i))
+		_queue(0.04 * float(i), _finish_pop.bind(Vector2(x, y), FESTIVE[i % FESTIVE.size()]))
+	_confetti_cone(Vector2(x0 - 10.0, y), 26, 900.0, -PI * 0.3, 0.35)
+	_confetti_cone(Vector2(x0 + w + 10.0, y), 26, 900.0, -PI * 0.7, 0.35)
+	for i in 10:
+		var p := Vector2(x0 + w * _rng.randf(), y + _rng.randf_range(-16.0, 16.0))
+		_emit(p, Vector2(_rng.randf_range(-40.0, 40.0), -_rng.randf_range(60.0, 180.0)), K_SPARKLE, Color.WHITE if i % 2 == 0 else GOLD_LIGHT, _rng.randf_range(9.0, 14.0), _rng.randf_range(0.5, 0.8), 0.0, 1.2, F_GLOW | F_TWINKLE | F_POP)
+
+
+func _finish_pop(p: Vector2, c: Color) -> void:
+	_add_ring(p, Color(c.lightened(0.35), 0.95), 8.0, 70.0, 6.0, 0.32, 0.0)
+	_emit(p, Vector2.ZERO, K_FLARE, Color(1, 1, 1, 0.9), 54.0, 0.28, 0.0, 0.0, F_GLOW_ONLY | F_KEEP)
+	for i in 5:
+		var a := -PI * 0.5 + _rng.randf_range(-1.2, 1.2)
+		_emit(p, Vector2(cos(a), sin(a)) * _rng.randf_range(200.0, 340.0), K_STAR, c.lightened(0.2), _rng.randf_range(7.0, 10.0), _rng.randf_range(0.45, 0.7), 500.0, 1.8, F_GLOW | F_POP)
+
+
+## Boss takes a hit: impact flash + flare, crisp double ring, hot sparks and debris in the boss colour.
+func boss_hit(pos: Vector2, color: Color) -> void:
+	_emit(pos, Vector2.ZERO, K_CIRCLE, Color(1, 1, 1, 1.0), 76.0, 0.1, 0.0, 0.0, F_GLOW | F_KEEP)
+	_emit(pos, Vector2.ZERO, K_FLARE, Color(color.lightened(0.6), 1.0), 110.0, 0.3, 0.0, 0.0, F_GLOW_ONLY | F_KEEP)
+	_add_ring(pos, Color.WHITE, 22.0, 130.0, 14.0, 0.26, 0.0)
+	_add_ring(pos, Color(color.lightened(0.3), 0.9), 14.0, 180.0, 7.0, 0.42, 0.06)
+	var base := _rng.randf() * TAU
+	for i in 10:
+		var a := base + TAU * float(i) / 10.0 + _rng.randf_range(-0.12, 0.12)
+		var d := Vector2(cos(a), sin(a))
+		_emit(pos + d * 20.0, d * _rng.randf_range(520.0, 900.0), K_SPARK, Color.WHITE if i % 2 == 0 else color.lightened(0.5), _rng.randf_range(4.0, 6.0), _rng.randf_range(0.3, 0.45), 600.0, 2.2, F_GLOW)
+	for i in 8:
+		var a2 := _rng.randf() * TAU
+		_emit(pos, Vector2(cos(a2), sin(a2)) * _rng.randf_range(220.0, 480.0) + Vector2(0, -120), K_CHUNK, color if i % 3 != 0 else color.lightened(0.35), _rng.randf_range(7.0, 12.0), _rng.randf_range(0.55, 0.8), 1300.0, 0.8, F_POP)
+
+
+## Boss defeated: a chain of 6 explosions across the body, then a huge final blast with light rays, smoke,
+## goo, debris and confetti (~1.2 s).
+func boss_explode(pos: Vector2, color: Color) -> void:
+	boss_hit(pos, color)
+	for j in 6:
+		var a := TAU * float(j) / 6.0 + _rng.randf_range(-0.4, 0.4)
+		var off := Vector2(cos(a), sin(a)) * _rng.randf_range(50.0, 120.0)
+		_queue(0.12 + 0.12 * float(j), _boss_pop.bind(pos + off, color))
+	_queue(0.95, _boss_final.bind(pos, color))
+
+
+func _boss_pop(p: Vector2, c: Color) -> void:
+	_emit(p, Vector2.ZERO, K_FLARE, Color(1, 0.95, 0.8, 1.0), 80.0, 0.25, 0.0, 0.0, F_GLOW_ONLY | F_KEEP)
+	_add_ring(p, Color(c.lightened(0.4), 0.9), 10.0, 90.0, 8.0, 0.3, 0.0)
+	for i in 4:
+		var a := _rng.randf() * TAU
+		_emit(p, Vector2(cos(a), sin(a)) * _rng.randf_range(40.0, 120.0), K_SMOKE, Color(c.darkened(0.45), 0.55), _rng.randf_range(18.0, 28.0), _rng.randf_range(0.6, 0.9), -60.0, 2.0, F_GROW)
+	for i in 6:
+		var a2 := _rng.randf() * TAU
+		_emit(p, Vector2(cos(a2), sin(a2)) * _rng.randf_range(300.0, 600.0), K_SPARK, GOLD_LIGHT if i % 2 == 0 else Color.WHITE, _rng.randf_range(3.5, 5.5), _rng.randf_range(0.3, 0.45), 500.0, 2.2, F_GLOW)
+
+
+func _boss_final(p: Vector2, c: Color) -> void:
+	_emit(p, Vector2.ZERO, K_CIRCLE, Color(1, 1, 1, 0.8), 80.0, 0.12, 0.0, 0.0, F_GLOW | F_KEEP)
+	_emit(p, Vector2.ZERO, K_CIRCLE, Color(1, 0.97, 0.9, 0.9), 170.0, 0.3, 0.0, 0.0, F_GLOW | F_GLOW_ONLY | F_KEEP)
+	_emit(p, Vector2.ZERO, K_FLARE, Color(1, 1, 0.92, 1.0), 300.0, 0.6, 0.0, 0.0, F_GLOW_ONLY | F_KEEP)
+	_rays(p, GOLD_LIGHT, 14, 420.0, 0.9, _rng.randf() * TAU)
+	_add_ring(p, Color.WHITE, 40.0, 420.0, 18.0, 0.6, 0.0)
+	_add_ring(p, Color(c.lightened(0.3), 0.9), 30.0, 330.0, 12.0, 0.7, 0.08)
+	_add_ring(p, Color(GOLD, 0.85), 20.0, 250.0, 8.0, 0.75, 0.16)
+	for i in 40:
+		var a := _rng.randf() * TAU
+		var col := c.lightened(_rng.randf_range(-0.1, 0.25))
+		_emit(p, Vector2(cos(a), sin(a)) * _rng.randf_range(300.0, 1000.0), K_GOO if i % 2 == 0 else K_CHUNK, col, _rng.randf_range(7.0, 15.0), _rng.randf_range(0.7, 1.2), 1100.0, 0.9, F_POP)
+	for i in 8:
+		var a2 := _rng.randf() * TAU
+		_emit(p + Vector2(cos(a2), sin(a2)) * 40.0, Vector2(cos(a2), sin(a2)) * _rng.randf_range(80.0, 200.0), K_SMOKE, Color(c.darkened(0.5), 0.5), _rng.randf_range(30.0, 46.0), _rng.randf_range(0.9, 1.3), -50.0, 1.6, F_GROW)
+	_confetti_cone(p, 44, 900.0, -PI * 0.5, 1.4)
+	for j in 3:
+		var off := Vector2((float(j) - 1.0) * 170.0, -140.0 - 50.0 * float(j % 2))
+		_queue(0.15 + 0.14 * float(j), _firework_burst.bind(p + off, FESTIVE[(j * 2 + 1) % FESTIVE.size()], 1.2))
+
+
+## Coins fly from `from` to `to` (e.g. a HUD counter; UI space is fine): they burst out, curve and home in,
+## spinning, each landing with a tiny sparkle pop and a coin_arrived(to) signal. Staggered; capped.
+func coin_fly(from: Vector2, to: Vector2, n: int = 8) -> void:
+	var cnt := clampi(n, 1, 24)
+	var d := to - from
+	var side := Vector2(-d.y, d.x).normalized() if d.length_squared() > 1.0 else Vector2.RIGHT
+	for i in cnt:
+		if _cn >= MAX_COINS:
+			return
+		var k := _cn
+		_cn += 1
+		var a := _rng.randf() * TAU
+		var spread := Vector2(cos(a), sin(a)) * _rng.randf_range(50.0, 110.0)
+		_cn_p0[k] = from
+		_cn_p1[k] = from + spread + side * _rng.randf_range(-90.0, 90.0) - d * 0.12
+		_cn_p2[k] = to
+		_cn_t[k] = 0.0
+		_cn_dur[k] = _rng.randf_range(0.55, 0.8)
+		_cn_delay[k] = 0.045 * float(i)
+		_cn_spin[k] = _rng.randf() * TAU
+	_dirty = true
+
+
+## Live coins of coin_fly (tests / UI).
+func coin_count() -> int:
+	return _cn
+
+
+## Radial soft light rays (additive pass only): n rays of length len that grow and fade.
+func _rays(p: Vector2, c: Color, n: int, len: float, life: float, rot0: float) -> void:
+	for i in n:
+		var a := rot0 + TAU * float(i) / float(n) + _rng.randf_range(-0.08, 0.08)
+		_emit(p, Vector2.ZERO, K_RAY, Color(c, 0.55), len * _rng.randf_range(0.7, 1.0), life * _rng.randf_range(0.8, 1.0), 0.0, 0.0, F_GLOW_ONLY | F_GROW)
+		if _last_slot >= 0:
+			_rot[_last_slot] = a
+			_spin[_last_slot] = 0.25
+
+
 func clear() -> void:
 	_life.fill(0.0)
 	_alive = 0
@@ -352,6 +689,15 @@ func clear() -> void:
 	_aura_ttl.fill(0.0)
 	_aura_al.fill(0.0)
 	_aura_a = 0.0
+	_sh_ttl.fill(0.0)
+	_sh_al.fill(0.0)
+	_mg_ttl.fill(0.0)
+	_mg_al.fill(0.0)
+	_gh_ttl.fill(0.0)
+	_gh_al.fill(0.0)
+	_gh_fill.fill(0)
+	_slots_a = 0.0
+	_cn = 0
 	queue_redraw()
 	_glow.queue_redraw()
 	_text.queue_redraw()
@@ -363,20 +709,22 @@ func particle_count() -> int:
 
 
 func is_idle() -> bool:
-	return _alive == 0 and _rings.is_empty() and _splats.is_empty() and _texts.is_empty() and _pending.is_empty() and _aura_a <= 0.0
+	return _alive == 0 and _rings.is_empty() and _splats.is_empty() and _texts.is_empty() and _pending.is_empty() \
+		and _aura_a <= 0.0 and _slots_a <= 0.0 and _cn == 0
 
 
 # =============================================================================================== effects
 
 func _fx_pop(pos: Vector2, c: Color, m: float) -> void:
-	_add_ring(pos, c.lightened(0.35), 12.0, 62.0 * m, 7.0, 0.32, 0.0)
-	var n := int(10 * m)
+	_add_ring(pos, c.lightened(0.35), 12.0, 62.0 * m, 7.0, 0.32, 0.03)
+	var n := int(9 * m)
+	var base := _rng.randf() * TAU
 	for i in n:
-		var a := TAU * float(i) / float(n) + _rng.randf_range(-0.2, 0.2)
-		_emit(pos, Vector2(cos(a), sin(a)) * _rng.randf_range(260.0, 420.0) * m, K_CIRCLE, c.lightened(_rng.randf_range(0.0, 0.3)), _rng.randf_range(6.0, 10.0) * sqrt(m), _rng.randf_range(0.4, 0.58), 260.0, 4.5, F_POP)
+		var a := base + TAU * float(i) / float(n) + _rng.randf_range(-0.15, 0.15)
+		_emit(pos, Vector2(cos(a), sin(a)) * _rng.randf_range(260.0, 400.0) * m, K_CIRCLE, c.lightened(_rng.randf_range(0.05, 0.35)), _rng.randf_range(6.0, 9.5) * sqrt(m), _rng.randf_range(0.38, 0.55), 260.0, 4.5, F_POP)
 	for i in 4:
-		var a2 := _rng.randf() * TAU
-		_emit(pos, Vector2(cos(a2), sin(a2)) * _rng.randf_range(80.0, 160.0), K_SPARKLE, Color.WHITE, _rng.randf_range(7.0, 10.0), 0.4, 0.0, 3.0, F_GLOW)
+		var a2 := base + TAU * (float(i) + 0.5) / 4.0
+		_emit(pos + Vector2(cos(a2), sin(a2)) * 14.0, Vector2(cos(a2), sin(a2)) * _rng.randf_range(90.0, 150.0), K_SPARKLE, Color.WHITE, _rng.randf_range(8.0, 11.0), 0.42, 0.0, 3.0, F_GLOW | F_POP)
 
 
 func _fx_confetti(pos: Vector2, c: Color, m: float) -> void:
@@ -453,6 +801,7 @@ func _confetti_rain(n: int) -> void:
 # =============================================================================================== pools
 
 func _emit(p: Vector2, v: Vector2, kind: int, c: Color, size: float, life: float, grav: float, drag: float, flags: int) -> void:
+	_last_slot = -1
 	# quality scaler: low keeps 2 of 5, medium 3 of 4 (deterministic so effects keep their shape)
 	if not (flags & F_KEEP):
 		var q: int = Tuning.quality
@@ -481,6 +830,7 @@ func _emit(p: Vector2, v: Vector2, kind: int, c: Color, size: float, life: float
 	_rot[i] = _rng.randf() * TAU
 	_spin[i] = _rng.randf_range(-7.0, 7.0) if kind == K_CONFETTI or kind == K_SQUARE or kind == K_CHUNK else _rng.randf_range(-3.0, 3.0)
 	_seed[i] = _rng.randf() * TAU
+	_last_slot = i
 	_dirty = true
 
 
@@ -578,6 +928,9 @@ func _process(frame_delta: float) -> void:
 			amax = maxf(amax, al)
 		_aura_a = amax
 		_dirty = true
+	_update_slots(delta)
+	if _cn > 0:
+		_update_coins(delta)
 	if _alive > 0:
 		var i := 0
 		while i < _alive:
@@ -630,7 +983,7 @@ func _process(frame_delta: float) -> void:
 			_texts.remove_at(j)
 		j -= 1
 	# redraw only while something is (or just stopped being) visible
-	var busy := _alive > 0 or not _rings.is_empty() or not _splats.is_empty() or _aura_a > 0.0
+	var busy := _alive > 0 or not _rings.is_empty() or not _splats.is_empty() or _aura_a > 0.0 or _slots_a > 0.0 or _cn > 0
 	if busy or _dirty:
 		queue_redraw()
 		_glow.queue_redraw()
@@ -639,10 +992,99 @@ func _process(frame_delta: float) -> void:
 	_dirty = busy or not _texts.is_empty()
 
 
+func _update_slots(delta: float) -> void:
+	_sh_calls = 0
+	_mg_calls = 0
+	_gh_calls = 0
+	if _slots_a <= 0.0 and _sh_ttl[0] <= 0.0 and _sh_ttl[1] <= 0.0 and _sh_ttl[2] <= 0.0 \
+			and _mg_ttl[0] <= 0.0 and _mg_ttl[1] <= 0.0 and _mg_ttl[2] <= 0.0 \
+			and _gh_ttl[0] <= 0.0 and _gh_ttl[1] <= 0.0 and _gh_ttl[2] <= 0.0:
+		return
+	var amax := 0.0
+	for k in MAX_SLOTS:
+		var a := _sh_al[k]
+		if _sh_ttl[k] > 0.0:
+			_sh_ttl[k] -= delta
+			a = minf(a + delta * 6.0, 1.0)
+		elif a > 0.0:
+			a = maxf(a - delta * 5.0, 0.0)
+		_sh_al[k] = a
+		var m := _mg_al[k]
+		if _mg_ttl[k] > 0.0:
+			_mg_ttl[k] -= delta
+			m = minf(m + delta * 5.0, 1.0)
+		elif m > 0.0:
+			m = maxf(m - delta * 5.0, 0.0)
+		_mg_al[k] = m
+		var g := _gh_al[k]
+		if _gh_ttl[k] > 0.0:
+			_gh_ttl[k] -= delta
+			g = minf(g + delta * 6.0, 1.0)
+		elif g > 0.0:
+			g = maxf(g - delta * 4.0, 0.0)
+		_gh_al[k] = g
+		if g > 0.0:
+			# sample the trail; after the calls stop the echoes collapse onto the last position
+			_gh_acc[k] += delta
+			if _gh_acc[k] >= 0.035:
+				_gh_acc[k] = 0.0
+				var h := (_gh_head[k] + 1) % GHOST_N
+				_gh_head[k] = h
+				_gh_hist[k * GHOST_N + h] = _gh_pos[k]
+				_gh_fill[k] = mini(_gh_fill[k] + 1, GHOST_N)
+		amax = maxf(amax, maxf(a, maxf(m, g)))
+	_slots_a = amax
+	_dirty = true
+
+
+func _update_coins(delta: float) -> void:
+	var i := 0
+	while i < _cn:
+		if _cn_delay[i] > 0.0:
+			_cn_delay[i] -= delta
+			i += 1
+			continue
+		var t := _cn_t[i] + delta / _cn_dur[i]
+		_cn_spin[i] += delta * 13.0
+		if t >= 1.0:
+			_coin_land(_cn_p2[i])
+			var last := _cn - 1
+			_cn_p0[i] = _cn_p0[last]
+			_cn_p1[i] = _cn_p1[last]
+			_cn_p2[i] = _cn_p2[last]
+			_cn_t[i] = _cn_t[last]
+			_cn_dur[i] = _cn_dur[last]
+			_cn_delay[i] = _cn_delay[last]
+			_cn_spin[i] = _cn_spin[last]
+			_cn = last
+			continue
+		_cn_t[i] = t
+		i += 1
+	_dirty = true
+
+
+func _coin_pos(i: int) -> Vector2:
+	var t := _cn_t[i]
+	var e := 0.5 * (t + t * t * t)
+	var u := 1.0 - e
+	return _cn_p0[i] * (u * u) + _cn_p1[i] * (2.0 * u * e) + _cn_p2[i] * (e * e)
+
+
+func _coin_land(p: Vector2) -> void:
+	_add_ring(p, Color(GOLD_LIGHT, 0.9), 4.0, 26.0, 3.0, 0.2, 0.0)
+	_emit(p, Vector2.ZERO, K_FLARE, Color(1, 0.95, 0.7, 0.9), 26.0, 0.18, 0.0, 0.0, F_GLOW_ONLY | F_KEEP)
+	for j in 2:
+		var a := _rng.randf() * TAU
+		_emit(p, Vector2(cos(a), sin(a)) * _rng.randf_range(60.0, 130.0), K_SPARKLE, GOLD_LIGHT, _rng.randf_range(5.0, 7.0), 0.3, 0.0, 3.0, F_GLOW)
+	coin_arrived.emit(p)
+
+
 # =============================================================================================== draw
 
 func _scale_of(i: int) -> float:
 	var k := 1.0 - _life[i] / _max[i]
+	if _flags[i] & F_GROW:
+		return 0.35 + 0.65 * (1.0 - pow(1.0 - k, 2.0))
 	var s := 1.0 - smoothstep(0.55, 1.0, k)
 	if _flags[i] & F_POP:
 		# ease-out-back pop-in with a little overshoot
@@ -653,6 +1095,10 @@ func _scale_of(i: int) -> float:
 func _alpha_of(i: int) -> float:
 	var k := 1.0 - _life[i] / _max[i]
 	var a := 1.0 - smoothstep(0.6, 1.0, k)
+	if _flags[i] & F_GROW:
+		a = smoothstep(0.0, 0.08, k) * (1.0 - k) * (1.0 - k)
+	elif _flags[i] & F_GLOW_ONLY:
+		a = 1.0 - smoothstep(0.25, 1.0, k)
 	if _flags[i] & F_TWINKLE:
 		a *= 0.55 + 0.45 * sin(_t * 30.0 + _seed[i] * 5.0)
 	return a
@@ -683,6 +1129,8 @@ func _draw() -> void:
 		U.spr(self, tex, B.DISC, sp + Vector2(-0.3, -0.35) * b0.z * sc, b0.z * sc * 0.28, Color(1, 1, 1, a * 0.55))
 	if _alive > 0:
 		for i in _alive:
+			if _flags[i] & F_GLOW_ONLY:
+				continue
 			var sc := _scale_of(i)
 			if sc <= 0.01:
 				continue
@@ -727,6 +1175,10 @@ func _draw() -> void:
 					U.spr_xf(self, tex, B.STREAK, p, vs.angle(), ln, maxf(r * 2.0, 2.5), c)
 				K_CHUNK:
 					U.spr_xf(self, tex, B.CHUNK, p, _rot[i], r, r * 0.85, c)
+				K_SMOKE:
+					U.spr_xf(self, tex, B.SMOKE, p, _rot[i] * 0.3, r, r, c)
+				K_COIN:
+					U.spr_xf(self, tex, B.COIN, p, 0.0, r * maxf(absf(cos(_rot[i] * 2.0)), 0.15), r, c)
 	# rings: crisp shockwaves with an ease-out-cubic expansion
 	for rg in _rings:
 		if rg.delay > 0.0:
@@ -738,6 +1190,18 @@ func _draw() -> void:
 		var c: Color = rg.c
 		c.a *= pow(1.0 - k, 1.3)
 		U.ring_spr(self, tex, rg.p, rad, w, c, rg.rot, rg.sq)
+	if _slots_a > 0.0:
+		_draw_slots(tex)
+	if _cn > 0:
+		for i in _cn:
+			if _cn_delay[i] > 0.0:
+				continue
+			var t := _cn_t[i]
+			var pop := 0.3 + 0.7 * U.ease_out_back(t / 0.18, 2.4)
+			var r := 15.0 * pop * (1.0 - 0.25 * smoothstep(0.75, 1.0, t))
+			var fl := cos(_cn_spin[i])
+			var col := GOLD.lerp(Color("ffb02e"), 0.35 * (1.0 - absf(fl)))
+			U.spr_xf(self, tex, B.COIN, _coin_pos(i), 0.0, r * maxf(absf(fl), 0.14), r, col)
 
 
 func _draw_text() -> void:
@@ -769,7 +1233,11 @@ func _draw_glow() -> void:
 		return
 	if _alive > 0:
 		for i in _alive:
-			if not (_flags[i] & F_GLOW):
+			var fl := _flags[i]
+			if fl & F_GLOW_ONLY:
+				_draw_glow_only(tex, i)
+				continue
+			if not (fl & F_GLOW):
 				continue
 			var sc := _scale_of(i)
 			var a := _alpha_of(i)
@@ -792,6 +1260,100 @@ func _draw_glow() -> void:
 			U.soft_ring(_glow, tex, rg.p, rad, Color(c, c.a * 0.2 * (1.0 - k)))
 	if _aura_a > 0.0:
 		_draw_aura(tex)
+	if _slots_a > 0.0:
+		_draw_slots_glow(tex)
+	if _cn > 0:
+		for i in _cn:
+			if _cn_delay[i] <= 0.0:
+				U.spr(_glow, tex, B.GLOW, _coin_pos(i), 30.0, Color(1.0, 0.82, 0.3, 0.38))
+
+
+func _draw_glow_only(tex: Texture2D, i: int) -> void:
+	var a := _alpha_of(i)
+	var c := _col[i]
+	c.a *= a
+	if c.a <= 0.004:
+		return
+	var r := _size[i] * _scale_of(i)
+	var p := _pos[i]
+	match _kind[i]:
+		K_FLARE:
+			var k := 1.0 - _life[i] / _max[i]
+			var fr := _size[i] * (0.55 + 0.45 * U.ease_out_back(k / 0.2, 2.0)) * (1.0 - 0.3 * k)
+			U.spr_xf(_glow, tex, B.FLARE, p, _rot[i] * 0.08, fr, fr, c)
+		K_RAY:
+			var d := Vector2(cos(_rot[i]), sin(_rot[i]))
+			U.spr_xf(_glow, tex, B.RAY, p + d * r * 0.5, _rot[i], r * 0.5, r * 0.13, c)
+		_:
+			U.spr(_glow, tex, B.GLOW, p, r * 1.6, c)
+
+
+## Shield bubbles, magnet fields and ghost echoes (normal-blend part).
+func _draw_slots(tex: Texture2D) -> void:
+	for k in MAX_SLOTS:
+		var g := _gh_al[k]
+		if g > 0.0 and _gh_fill[k] > 1:
+			var col := _gh_col[k].lightened(0.25)
+			var rad := _gh_rad[k]
+			var n := _gh_fill[k]
+			for e in range(n - 1, 0, -1):
+				var idx := k * GHOST_N + posmod(_gh_head[k] - e, GHOST_N)
+				var f := float(e) / float(GHOST_N)
+				var rr := rad * (1.0 - 0.07 * float(e))
+				U.spr(self, tex, B.SOFT, _gh_hist[idx], rr * 1.25, Color(col, g * 0.3 * (1.0 - f)))
+				U.spr(self, tex, B.DISC, _gh_hist[idx], rr * 0.92, Color(col, g * 0.26 * (1.0 - f)))
+	for k in MAX_SLOTS:
+		var a := _sh_al[k]
+		if a <= 0.0:
+			continue
+		var st := _sh_str[k]
+		var flick := 1.0 if st > 0.34 else 0.62 + 0.38 * sin(_t * 38.0)
+		var r := _sh_r[k]
+		var wob := sin(_t * 5.3 + float(k) * 1.7) * 0.035
+		U.spr_xf(self, tex, B.SHIELD, _sh_pos[k], sin(_t * 0.7) * 0.3, r * (1.0 + wob), r * (1.0 - wob), Color(SHIELD_COL, a * (0.5 + 0.4 * st) * flick))
+	var qn := 8 if Tuning.quality > 0 else 4
+	for k in MAX_SLOTS:
+		var m := _mg_al[k]
+		if m <= 0.0:
+			continue
+		var r := _mg_r[k]
+		var p := _mg_pos[k]
+		for i in 3:
+			var f := fposmod(_t * 0.85 + float(i) / 3.0, 1.0)
+			var al := m * smoothstep(0.0, 0.3, f) * (1.0 - smoothstep(0.8, 1.0, f)) * 0.55
+			U.ring_spr(self, tex, p, r * (1.0 - 0.8 * f), 2.5 + 2.0 * f, Color(MAGNET_A if i % 2 == 0 else MAGNET_B, al))
+		for j in qn:
+			var ang := TAU * float(j) / float(qn) + _t * 0.35
+			var f2 := fposmod(_t * 1.25 + float(j) * 0.37, 1.0)
+			var d := Vector2(cos(ang), sin(ang))
+			var al2 := m * sin(f2 * PI) * 0.75
+			U.spr_xf(self, tex, B.STREAK, p + d * r * (1.05 - 0.8 * f2), ang, 13.0, 3.5, Color(MAGNET_B if j % 2 == 0 else MAGNET_A, al2))
+
+
+## Shield / magnet / ghost glow (additive part).
+func _draw_slots_glow(tex: Texture2D) -> void:
+	for k in MAX_SLOTS:
+		var a := _sh_al[k]
+		if a > 0.0:
+			var st := _sh_str[k]
+			var r := _sh_r[k]
+			var p := _sh_pos[k]
+			U.soft_ring(_glow, tex, p, r * 0.96, Color(SHIELD_COL, a * (0.25 + 0.25 * st)))
+			for j in 2:
+				var ang := _t * 2.1 + PI * float(j) + float(k)
+				U.spr_xf(_glow, tex, B.FLARE, p + Vector2(cos(ang), sin(ang)) * r * 0.86, 0.0, 16.0 - 5.0 * float(j), 16.0 - 5.0 * float(j), Color(1, 1, 1, a * (0.8 - 0.35 * float(j)) * (0.5 + 0.5 * st)))
+		var m := _mg_al[k]
+		if m > 0.0:
+			U.soft_ring(_glow, tex, _mg_pos[k], _mg_r[k], Color(MAGNET_A.lerp(MAGNET_B, 0.5 + 0.5 * sin(_t * 3.0)), m * 0.16))
+		var g := _gh_al[k]
+		if g > 0.0 and _gh_fill[k] > 2:
+			var col := _gh_col[k].lightened(0.45)
+			for e in [2, 4]:
+				if e >= _gh_fill[k]:
+					continue
+				var idx: int = k * GHOST_N + posmod(_gh_head[k] - e, GHOST_N)
+				var tw := 0.5 + 0.5 * sin(_t * 17.0 + float(e) * 2.0)
+				U.spr_xf(_glow, tex, B.SPARKLE, _gh_hist[idx] + Vector2(_gh_rad[k] * 0.4, -_gh_rad[k] * 0.3), 0.0, 9.0, 9.0, Color(col, g * 0.6 * tw))
 
 
 func _draw_aura(tex: Texture2D) -> void:
@@ -805,6 +1367,12 @@ func _draw_aura(tex: Texture2D) -> void:
 		var p := _aura_pos[k]
 		U.spr(_glow, tex, B.GLOW, p, r * (2.1 + 0.15 * beat), Color(1.0, 0.82, 0.3, 0.42 * a))
 		U.soft_ring(_glow, tex, p, r * (1.12 + 0.06 * beat), Color(1.0, 0.92, 0.55, 0.5 * a))
+		# slow golden light rays turning behind the blob
+		for j in 5:
+			var ra := _t * 0.6 + TAU * float(j) / 5.0 + float(k)
+			var d := Vector2(cos(ra), sin(ra))
+			var rl := r * (1.55 + 0.25 * sin(_t * 2.0 + float(j) * 1.3))
+			U.spr_xf(_glow, tex, B.RAY, p + d * rl * 0.5, ra, rl * 0.5, rl * 0.16, Color(1.0, 0.86, 0.45, 0.2 * a))
 		for i in n:
 			var ang := _t * 2.6 + TAU * float(i) / float(n) + float(k) * 0.5
 			var rr := r * (1.25 + 0.12 * sin(_t * 4.0 + float(i)))

@@ -2,6 +2,7 @@ extends SceneTree
 ## Visual/FX module tests: theme style completeness, backgrounds, overlay, particle pools, previews.
 ## godot --headless --path . --fixed-fps 60 -s res://tests/test_fx.gd
 
+const U := preload("res://scripts/fx/fx_util.gd")
 const KEYS := {
 	"id": TYPE_STRING, "name": TYPE_STRING, "dark": TYPE_BOOL, "bg_mode": TYPE_INT,
 	"bg_top": TYPE_COLOR, "bg_bottom": TYPE_COLOR, "bg_accent": TYPE_COLOR, "bg_accent2": TYPE_COLOR,
@@ -44,6 +45,10 @@ func _initialize() -> void:
 	await _test_overlay()
 	await _test_fx()
 	await _test_fx_new()
+	await _test_variants()
+	await _test_weather()
+	await _test_overlay_v12()
+	await _test_fx_v12()
 	await _test_previews()
 	print("FX TESTS DONE: %d failure(s)" % fails)
 	quit(1 if fails > 0 else 0)
@@ -333,6 +338,317 @@ func _test_fx_new() -> void:
 	fx.clear()
 	# batching: every sprite comes from the shared atlas; text lives on its own child
 	check(fx.get_child_count() == 2, "FxLayer = body + Glow + Text canvas items only")
+	fx.queue_free()
+	await frames(2)
+
+
+# ---------------------------------------------------------------- v1.2: time-of-day variants
+func _test_variants() -> void:
+	Tuning.quality = 2
+	var bg := GameBackground.new()
+	get_root().add_child(bg)
+	await frames(2)
+	check(bg.has_method("set_variant") and bg.has_method("variant_count") and bg.has_method("set_weather"), "GameBackground exposes set_variant / variant_count / set_weather")
+	check(bg.variant_count() == 4 and ThemeStyles.variant_count() == 4, "4 variants (dawn/day/dusk/night)")
+	var uni_keys := ["c_top", "c_bottom", "c_accent", "c_accent2", "c_land", "c_rim", "sky_body", "body_col", "glow_col", "stars", "lights", "c_fog", "tint"]
+	var all_ok := true
+	var distinct := true
+	var night_darker := true
+	for id in ThemeStyles.IDS:
+		var dv := ThemeStyles.default_variant(id)
+		if dv < 0 or dv > 3:
+			all_ok = false
+		var tops: Array = []
+		for v in 4:
+			var vp: Dictionary = ThemeStyles.variant_params(id, v)
+			for k in uni_keys:
+				if not vp.has(k):
+					all_ok = false
+			tops.append([vp.c_top, vp.c_bottom, vp.c_accent])
+		for a in 4:
+			for b in range(a + 1, 4):
+				var dsum := 0.0
+				for j in 3:
+					var ca: Color = tops[a][j]
+					var cb: Color = tops[b][j]
+					dsum += absf(ca.r - cb.r) + absf(ca.g - cb.g) + absf(ca.b - cb.b)
+				if dsum < 0.25:
+					distinct = false
+		var day: Dictionary = ThemeStyles.variant_params(id, 1)
+		var night: Dictionary = ThemeStyles.variant_params(id, 3)
+		if (night.c_top as Color).get_luminance() > (day.c_top as Color).get_luminance() + 0.02:
+			night_darker = false
+		if float(night.stars) < float(day.stars):
+			night_darker = false
+	check(all_ok, "every theme has 4 complete variant parameter sets + a valid default")
+	check(distinct, "variant skies are distinct per theme")
+	check(night_darker, "night is darker + starrier than day for every theme")
+	# shader takes every uniform the variants drive
+	var code: String = (load("res://assets/shaders/background.gdshader") as Shader).code
+	var missing := ""
+	for k in U.VARIANT_UNIFORMS:
+		if not code.contains("uniform") or not code.contains(" " + String(k) + " "):
+			missing += String(k) + " "
+	check(missing == "", "background shader declares every variant uniform %s" % missing)
+	# per theme: instant set + smooth transition into each variant
+	var trans_ok := true
+	var inst_ok := true
+	for id in ThemeStyles.IDS:
+		bg.set_variant(-1, true)
+		bg.set_theme(id, true)
+		await frames(1)
+		if bg.get_variant() != ThemeStyles.default_variant(id):
+			inst_ok = false
+		for v in 4:
+			bg.set_variant(v, true)
+			if bg.get_variant() != v or bg.is_variant_transitioning():
+				inst_ok = false
+			var m: ShaderMaterial = bg._sv_mat[bg._ci]
+			var want: Color = ThemeStyles.variant_params(id, v).c_top
+			var got: Color = m.get_shader_parameter("c_top")
+			if not got.is_equal_approx(want):
+				inst_ok = false
+		bg.set_variant(0, true)
+		bg.set_variant(3)
+		await frames(3)
+		if not bg.is_variant_transitioning():
+			trans_ok = false
+	check(inst_ok, "instant set_variant applies uniforms for all 10 themes x 4 variants")
+	check(trans_ok, "set_variant transitions smoothly (not instantly) for all themes")
+	# the transition lerps through intermediate colours and lands exactly
+	bg.set_theme("candy", true)
+	bg.set_variant(1, true)
+	var c_day: Color = ThemeStyles.variant_params("candy", 1).c_top
+	var c_night: Color = ThemeStyles.variant_params("candy", 3).c_top
+	bg.set_variant(3)
+	await frames(60)
+	var mid: Color = (bg._sv_mat[bg._ci] as ShaderMaterial).get_shader_parameter("c_top")
+	check(not mid.is_equal_approx(c_day) and not mid.is_equal_approx(c_night), "mid-transition sky is in between")
+	await frames(130)
+	var end: Color = (bg._sv_mat[bg._ci] as ShaderMaterial).get_shader_parameter("c_top")
+	check(end.is_equal_approx(c_night) and not bg.is_variant_transitioning(), "transition lands on the target variant")
+	check(bg.variant_name(3) == "night" and bg.variant_name(0) == "dawn", "variant names")
+	bg.set_variant(-1, true)
+	check(bg.get_variant() == ThemeStyles.default_variant("candy"), "set_variant(-1) = the theme's default")
+	bg.set_variant(99, true)
+	check(bg.get_variant() == 3, "out-of-range variants clamp")
+	# variant survives theme changes (endless keeps the time of day across zones)
+	bg.set_variant(0, true)
+	bg.set_theme("ocean", true)
+	await frames(2)
+	check(bg.get_variant() == 0 and ((bg._sv_mat[bg._ci] as ShaderMaterial).get_shader_parameter("c_top") as Color).is_equal_approx(ThemeStyles.variant_params("ocean", 0).c_top), "chosen variant persists across set_theme")
+	bg.queue_free()
+	await frames(2)
+
+
+
+# ---------------------------------------------------------------- v1.2: weather
+func _test_weather() -> void:
+	Tuning.quality = 2
+	var bg := GameBackground.new()
+	get_root().add_child(bg)
+	bg.set_theme("jungle", true)
+	await frames(2)
+	var w: Node2D = bg._weather
+	check(w != null and w.get_child_count() == 1, "weather layer = 1 node + 1 Glow child (<= 2 draw calls)")
+	check(not w.visible and bg.get_weather() == "", "clear weather is hidden (0 draw calls)")
+	var ids: Array = bg.weather_ids()
+	for k in ["rain", "snow", "embers", "bubbles", "leaves", "fireflies", "fog", "stardust"]:
+		check(ids.has(k), "weather id %s supported" % k)
+	var hi := {}
+	for k in ["rain", "snow", "embers", "bubbles", "leaves", "fireflies", "fog", "stardust"]:
+		bg.set_weather(k)
+		var t0 := 0
+		while w.kind != k and t0 < 200:
+			await process_frame
+			t0 += 1
+		await frames(80)
+		hi[k] = w.particle_count()
+		var inside := 0
+		for i in w._n:
+			if w.area.grow(300.0).has_point(w._p[i]):
+				inside += 1
+		check(w.kind == k and w.fade() > 0.95 and w.visible, "%s fades in" % k)
+		check(hi[k] > 0 and hi[k] <= w.MAX_N and inside == w._n, "%s: %d particles, all near the screen" % [k, hi[k]])
+	# fog drives the background shader's fog banks, and fades with the layer
+	bg.set_weather("fog")
+	await frames(90)
+	check(float((bg._sv_mat[bg._ci] as ShaderMaterial).get_shader_parameter("fog")) > 0.9, "fog weather drives the shader fog uniform")
+	bg.set_weather("")
+	await frames(90)
+	check(float((bg._sv_mat[bg._ci] as ShaderMaterial).get_shader_parameter("fog")) < 0.01, "fog uniform fades out with the weather")
+	check(not w.visible and w.particle_count() == 0, "weather off -> hidden again")
+	# cross-fade: old weather fades out before the new one fades in
+	bg.set_weather("snow")
+	await frames(90)
+	bg.set_weather("rain")
+	await frames(4)
+	check(w.kind == "snow" and w.fade() < 1.0 and bg.get_weather() == "rain", "changing weather fades the old one out first")
+	await frames(120)
+	check(w.kind == "rain" and w.fade() > 0.95, "...then fades the new one in")
+	# wind gusts are bounded and feed the shader
+	var wmin := 1.0
+	var wmax := -1.0
+	for i in 240:
+		wmin = minf(wmin, bg.get_wind())
+		wmax = maxf(wmax, bg.get_wind())
+		await process_frame
+	check(wmin >= -1.0 and wmax <= 1.0, "wind stays in -1..1 (%.2f..%.2f)" % [wmin, wmax])
+	# quality scaling
+	Tuning.quality = 0
+	bg.set_weather("")
+	await frames(90)
+	bg.set_weather("snow")
+	await frames(90)
+	var lo: int = w.particle_count()
+	check(lo > 0 and lo <= int(hi["snow"] * 0.5), "quality 0 weather is visibly cheaper (%d vs %d)" % [lo, hi["snow"]])
+	Tuning.quality = 2
+	bg.set_weather("bogus")
+	await frames(90)
+	check(bg.get_weather() == "" and not w.visible, "unknown weather id = clear")
+	# weather follows theme changes (tint) and survives them
+	bg.set_weather("leaves")
+	await frames(60)
+	bg.set_theme("candy", true)
+	await frames(2)
+	check(bg.get_weather() == "leaves" and w.visible, "weather persists across set_theme")
+	bg.queue_free()
+	await frames(2)
+
+
+# ---------------------------------------------------------------- v1.2: overlay
+func _test_overlay_v12() -> void:
+	var ov := ScreenOverlay.new()
+	get_root().add_child(ov)
+	await frames(2)
+	ov.boss_warning()
+	await frames(3)
+	var s: Dictionary = ov.get_state()
+	check(s.warn > 0.0 and s.visible, "boss_warning activates the overlay")
+	check(ov._edge_px > 0.0, "boss_warning alone draws edge strips only (cheap)")
+	check(float(ov._mat.get_shader_parameter("warn")) > 0.0, "boss_warning drives the shader")
+	ov.level_complete()
+	await frames(2)
+	s = ov.get_state()
+	check(s.sweep >= 0.0 and ov._edge_px < 0.0, "level_complete sweeps the full screen")
+	var t0 := Time.get_ticks_msec()
+	while Time.get_ticks_msec() - t0 < 2700:
+		await process_frame
+	s = ov.get_state()
+	check(s.sweep < 0.0 and s.warn == 0.0 and not s.visible, "level_complete + boss_warning finish and hide")
+	ov.boss_warning(0.5)
+	ov.level_complete()
+	ov.reset()
+	check(not ov.get_state().visible, "reset clears sweep + warning")
+	ov.queue_free()
+	await frames(2)
+
+
+# ---------------------------------------------------------------- v1.2: new FX APIs
+func _test_fx_v12() -> void:
+	Tuning.quality = 2
+	var fx := FxLayer.new()
+	get_root().add_child(fx)
+	await frames(1)
+	var p := Vector2(360, 640)
+	for k in ["flare", "ray", "smoke", "coin"]:
+		check(FxLayer.KIND_IDS.has(k), "particle kind %s registered" % k)
+	var one_shots := {
+		"powerup_pickup": func() -> void: fx.powerup_pickup(p, Color("6fe2ff")),
+		"giant_stomp": func() -> void: fx.giant_stomp(p),
+		"star_burst": func() -> void: fx.star_burst(p),
+		"finish_line_burst": func() -> void: fx.finish_line_burst(900.0),
+		"boss_hit": func() -> void: fx.boss_hit(p, Color("ff5a5a")),
+		"boss_explode": func() -> void: fx.boss_explode(p, Color("b46bff")),
+	}
+	for name in one_shots:
+		fx.clear()
+		(one_shots[name] as Callable).call()
+		await frames(2)
+		check(fx.particle_count() >= 10 and not fx.is_idle(), "%s spawns an effect (%d particles, %d rings)" % [name, fx.particle_count(), fx._rings.size()])
+		await frames(200)
+		check(fx.is_idle(), "%s drains to idle" % name)
+	# boss_explode chains: more explosions arrive after the first hit
+	fx.clear()
+	fx.boss_explode(p, Color.RED)
+	await frames(2)
+	var first := fx._rings.size()
+	await frames(60)
+	check(fx._rings.size() >= 2 and fx.particle_count() > 40, "boss_explode: chained blasts + final burst (%d rings, %d parts, first %d)" % [fx._rings.size(), fx.particle_count(), first])
+	await frames(240)
+	check(fx.is_idle(), "boss_explode fully drains")
+	# coin_fly: pooled, arrives, signals, drains
+	fx.clear()
+	var arrived := [0]
+	var last_pos := [Vector2.ZERO]
+	fx.coin_arrived.connect(func(pos: Vector2) -> void:
+		arrived[0] += 1
+		last_pos[0] = pos)
+	fx.coin_fly(Vector2(100, 1100), Vector2(640, 60), 10)
+	check(fx.coin_count() == 10, "coin_fly spawns n coins (%d)" % fx.coin_count())
+	await frames(20)
+	check(fx.coin_count() > 0 and arrived[0] < 10, "coins are in flight")
+	await frames(120)
+	check(arrived[0] == 10 and last_pos[0] == Vector2(640, 60) and fx.coin_count() == 0, "every coin arrives + signals coin_arrived(to) (%d)" % arrived[0])
+	fx.coin_fly(p, p + Vector2(10, 0), 500)
+	check(fx.coin_count() <= 24, "coin_fly clamps n (%d)" % fx.coin_count())
+	for i in 10:
+		fx.coin_fly(p, Vector2(0, 0), 24)
+	check(fx.coin_count() <= FxLayer.MAX_COINS, "coin pool capped (%d)" % fx.coin_count())
+	await frames(200)
+	check(fx.coin_count() == 0, "coin pool drains")
+	await frames(120)
+	check(fx.is_idle(), "coins leave no residue")
+	# per-frame slot APIs: one slot per call per frame, no allocations, fade out when calls stop
+	fx.clear()
+	var nparts0 := fx.particle_count()
+	for i in 40:
+		fx.shield_bubble(p, 60.0, 1.0)
+		fx.shield_bubble(p + Vector2(200, 0), 50.0, 0.2)
+		fx.magnet_field(p, 120.0)
+		fx.ghost_trail(p + Vector2(float(i) * 6.0, 0.0), Color("ff6fa8"), 40.0)
+		fx.ghost_trail(p + Vector2(-float(i) * 6.0, 0.0), Color("6fe2ff"), 40.0)
+		await process_frame
+	check(fx._sh_al[0] > 0.9 and fx._sh_al[1] > 0.9 and fx._sh_pos[1].x > p.x + 150.0, "shield_bubble drives one slot per blob")
+	check(fx._sh_al[2] == 0.0, "unused shield slot stays off")
+	check(fx._mg_al[0] > 0.9 and fx._mg_r[0] == 120.0, "magnet_field slot active")
+	check(fx._gh_al[0] > 0.9 and fx._gh_al[1] > 0.9 and fx._gh_fill[0] >= 5, "ghost_trail keeps a per-blob echo history (%d)" % fx._gh_fill[0])
+	check(fx._rings.is_empty() and fx.particle_count() - nparts0 <= 30, "slot APIs draw from state (no ring / particle spam: %d)" % fx.particle_count())
+	for i in 10:
+		fx.shield_bubble(p, 60.0)
+		await process_frame
+	check(fx._mg_al[0] < 0.95 and fx._sh_al[0] > 0.9, "magnet fades when its calls stop while shield continues")
+	await frames(90)
+	check(fx._sh_al[0] == 0.0 and fx._mg_al[0] == 0.0 and fx._gh_al[0] == 0.0 and fx._gh_al[1] == 0.0, "shield / magnet / ghost fade out when calls stop")
+	await frames(90)
+	check(fx.is_idle(), "slot APIs leave the layer idle")
+	for i in 5:
+		for k in 6:
+			fx.shield_bubble(p, 40.0)
+		await process_frame
+	check(fx._sh_al.size() == FxLayer.MAX_SLOTS, "extra per-frame calls beyond MAX_SLOTS are ignored")
+	fx.clear()
+	check(fx._sh_al[0] == 0.0 and fx.coin_count() == 0 and fx.is_idle(), "clear() resets slots + coins")
+	# upgraded effects keep layering inside the budget
+	fx.collect_effect("pop", p, Color("5ef2d0"), true)
+	fx.death_explosion(p, Color("ff6fa8"), Color("5ab8ff"))
+	fx.celebrate(p, 4)
+	check(fx.particle_count() <= FxLayer.MAX_PARTICLES, "upgraded effects respect the pool")
+	await frames(240)
+	check(fx.is_idle(), "upgraded effects drain")
+	# quality 0 is visibly cheaper for the new effects too
+	fx.clear()
+	fx.boss_hit(p, Color.RED)
+	fx.star_burst(p)
+	var n_hi := fx.particle_count()
+	fx.clear()
+	Tuning.quality = 0
+	fx.boss_hit(p, Color.RED)
+	fx.star_burst(p)
+	var n_lo := fx.particle_count()
+	check(n_lo > 0 and n_lo < n_hi, "quality 0 trims new effects (%d vs %d)" % [n_lo, n_hi])
+	Tuning.quality = 2
+	check(fx.get_child_count() == 2, "FxLayer still = body + Glow + Text (no new canvas items)")
 	fx.queue_free()
 	await frames(2)
 

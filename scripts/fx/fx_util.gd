@@ -103,13 +103,45 @@ static func closed(key: String, pts: PackedVector2Array) -> PackedVector2Array:
 	return _shapes[k]
 
 
-## Applies the shader parameters of a theme to a background ShaderMaterial.
-static func apply_bg_params(mat: ShaderMaterial, st: Dictionary) -> void:
+## Applies the shader parameters of a theme (and one of its environment variants, < 0 = the theme default)
+## to a background ShaderMaterial.
+static func apply_bg_params(mat: ShaderMaterial, st: Dictionary, variant: int = -1) -> void:
 	mat.set_shader_parameter("mode", int(st.get("bg_mode", 0)))
-	mat.set_shader_parameter("c_top", st.get("bg_top", Color.WHITE))
-	mat.set_shader_parameter("c_bottom", st.get("bg_bottom", Color.WHITE))
-	mat.set_shader_parameter("c_accent", st.get("bg_accent", Color.WHITE))
-	mat.set_shader_parameter("c_accent2", st.get("bg_accent2", Color.WHITE))
+	apply_variant_params(mat, ThemeStyles.variant_params(String(st.get("id", "candy")), variant))
+
+
+## Sets the palette / sky / landmark uniforms of a variant parameter dict (ThemeStyles.variant_params).
+const VARIANT_UNIFORMS := ["c_top", "c_bottom", "c_accent", "c_accent2", "c_land", "c_rim", "sky_body", "body_col",
+	"glow_col", "stars", "lights", "c_fog"]
+
+
+static func apply_variant_params(mat: ShaderMaterial, vp: Dictionary) -> void:
+	for k in VARIANT_UNIFORMS:
+		mat.set_shader_parameter(k, vp[k])
+
+
+## Linear blend of two variant parameter dicts (colours, Vector4 sky body, floats).
+static func lerp_variant(a: Dictionary, b: Dictionary, t: float) -> Dictionary:
+	var out := {}
+	for k in b:
+		var va: Variant = a.get(k, b[k])
+		var vb: Variant = b[k]
+		if vb is Color:
+			out[k] = (va as Color).lerp(vb, t)
+		elif vb is Vector4:
+			var a4: Vector4 = va
+			var b4: Vector4 = vb
+			if a4.w == b4.w:
+				out[k] = a4.lerp(b4, t)
+			else:
+				# sun <-> moon / none: the old body shrinks away, the new one grows in (kind flips halfway)
+				var r := a4.z * (1.0 - 2.0 * t) if t < 0.5 else b4.z * (2.0 * t - 1.0)
+				out[k] = Vector4(lerpf(a4.x, b4.x, t), lerpf(a4.y, b4.y, t), r, a4.w if t < 0.5 else b4.w)
+		elif vb is float:
+			out[k] = lerpf(float(va), float(vb), t)
+		else:
+			out[k] = vb
+	return out
 
 
 # =============================================================================================== atlas sprites
@@ -132,7 +164,9 @@ static func spr(ci: CanvasItem, tex: Texture2D, id: int, p: Vector2, r: float, c
 
 ## Rotated / non-uniformly scaled sprite: half extents (hx, hy) along its local axes, rotated by rot.
 static func spr_xf(ci: CanvasItem, tex: Texture2D, id: int, p: Vector2, rot: float, hx: float, hy: float, c: Color) -> void:
-	ci.draw_set_transform(p, rot, Vector2(hx * PAD, hy * PAD))
+	# draw_set_transform scales in parent space after rotating (non-uniform scale would skew), so build
+	# the local-scale transform explicitly.
+	ci.draw_set_transform_matrix(Transform2D(rot, Vector2(hx * PAD, hy * PAD), 0.0, p))
 	ci.draw_texture_rect_region(tex, Rect2(-1.0, -1.0, 2.0, 2.0), Baker.region(id), c)
 	ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
@@ -154,7 +188,7 @@ static func ring_spr(ci: CanvasItem, tex: Texture2D, p: Vector2, rad: float, w: 
 	if sq == 1.0 and rot == 0.0:
 		ci.draw_texture_rect_region(tex, Rect2(p.x - h, p.y - h, h * 2.0, h * 2.0), Baker.ring_region(k), c)
 	else:
-		ci.draw_set_transform(p, rot, Vector2(h, h * sq))
+		ci.draw_set_transform_matrix(Transform2D(rot, Vector2(h, h * sq), 0.0, p))
 		ci.draw_texture_rect_region(tex, Rect2(-1.0, -1.0, 2.0, 2.0), Baker.ring_region(k), c)
 		ci.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 

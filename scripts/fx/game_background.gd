@@ -9,13 +9,21 @@ extends CanvasLayer
 ## batch into ~2 draw calls each (shared FX atlas).
 ## Theme changes (set_theme(id) without `instant`) play a 1 s wipe: the new zone flows in from the top behind
 ## a glowing seam while the old ambient life fades out.
+## Environments: every theme has a far-layer landmark (castle, ship & reef, temple, skyline, volcano, gas giant,
+## crystal spires, lighthouse cliff, bubble towers, mountains) and 4 variants (set_variant: 0 dawn, 1 day,
+## 2 dusk, 3 night: palette, sky body, landmark tint / rim light, stars, night lights) that cross-fade over
+## VARIANT_TIME by lerping shader uniforms (no extra pass). set_weather(id) adds one batched, quality-scaled
+## weather layer (rain, snow, embers, bubbles, leaves, fireflies, fog, stardust) with gusting wind.
 
 const SHADER := preload("res://assets/shaders/background.gdshader")
 const COMPOSITE := preload("res://assets/shaders/bg_composite.gdshader")
 const U := preload("res://scripts/fx/fx_util.gd")
 const Ambient := preload("res://scripts/fx/ambient_particles.gd")
 const Foreground := preload("res://scripts/fx/foreground_layer.gd")
+const Weather := preload("res://scripts/fx/weather_layer.gd")
 const FADE_TIME := 1.0
+const VARIANT_TIME := 2.5
+const WEATHER_IDS := ["", "rain", "snow", "embers", "bubbles", "leaves", "fireflies", "fog", "stardust"]
 const RES_SCALE := [0.34, 0.4, 0.5]     ## background render scale per Tuning.quality
 
 var theme_id := ""
@@ -38,6 +46,14 @@ var _sv_theme: Array = ["", ""]
 var _ci := 0                    # index of the current theme's SubViewport
 var _comp: ColorRect
 var _cmat: ShaderMaterial
+
+var _variant := -1               # requested variant (-1: each theme's default)
+var _vp: Dictionary = {}         # variant params currently shown
+var _vp_from: Dictionary = {}
+var _vp_to: Dictionary = {}
+var _vt := 1.0                   # variant transition progress (>= 1: idle)
+var _weather: Node2D
+var _fog := 0.0                  # shown fog amount (fades with the weather layer)
 
 
 func _init() -> void:
@@ -66,6 +82,10 @@ func _init() -> void:
 	_cmat.shader = COMPOSITE
 	_comp.material = _cmat
 	add_child(_comp)
+	_weather = Weather.new()
+	_weather.name = "Weather"
+	_weather.z_index = 1
+	add_child(_weather)
 	visibility_changed.connect(_update_render_modes)
 
 
@@ -85,6 +105,7 @@ func _on_resize() -> void:
 	for h in [_cur, _old]:
 		if h != null:
 			_fit(h)
+	_weather.set_area(Rect2(Vector2.ZERO, _view))
 
 
 func set_theme(p_theme_id: String, instant: bool = false) -> void:
@@ -103,6 +124,9 @@ func set_theme(p_theme_id: String, instant: bool = false) -> void:
 	var h := _make_holder(id, st)
 	add_child(h)
 	var ni := _ci if (_cur == null or instant) else 1 - _ci
+	# the new theme starts directly in the requested variant (a running variant blend is finished)
+	_vp = ThemeStyles.variant_params(id, _variant)
+	_vt = 1.0
 	_setup_sv(ni, id, st)
 	_cmat.set_shader_parameter("vig_color", st.get("vignette", Color(0.35, 0.08, 0.3)))
 	_cmat.set_shader_parameter("vig_strength", 0.34 if bool(st.get("dark", false)) else 0.22)
@@ -124,7 +148,67 @@ func set_theme(p_theme_id: String, instant: bool = false) -> void:
 	_cmat.set_shader_parameter("tex_a", (_sv[_ci] as SubViewport).get_texture())
 	_cmat.set_shader_parameter("tex_b", (_sv[1 - _ci] as SubViewport).get_texture())
 	_cmat.set_shader_parameter("mix_t", _fade)
+	h.modulate = Color(_vp.tint, h.modulate.a)
+	_weather.set_theme_colors(st)
 	_update_render_modes()
+
+
+## Environment variant 0..3 (dawn / day / dusk / night; < 0 = the theme's default). Cross-fades smoothly over
+## VARIANT_TIME (instant = true: switch now). Kept across theme changes.
+func set_variant(v: int, instant: bool = false) -> void:
+	var nv := clampi(v, -1, ThemeStyles.VARIANT_COUNT - 1)
+	var eff_old := get_variant()
+	_variant = nv
+	if theme_id == "":
+		return
+	var target := ThemeStyles.variant_params(theme_id, nv)
+	if get_variant() == eff_old and _vt >= 1.0 and not instant:
+		return
+	if instant:
+		_vp = target
+		_vt = 1.0
+		_apply_variant()
+		return
+	_vp_from = _vp.duplicate()
+	_vp_to = target
+	_vt = 0.0
+
+
+## The variant shown (resolved: the theme default when none was requested).
+func get_variant() -> int:
+	return _variant if _variant >= 0 else ThemeStyles.default_variant(theme_id if theme_id != "" else "candy")
+
+
+func variant_count() -> int:
+	return ThemeStyles.VARIANT_COUNT
+
+
+func variant_name(v: int = -1) -> String:
+	return String(ThemeStyles.VARIANT_NAMES[clampi(get_variant() if v < 0 else v, 0, 3)])
+
+
+## True while a variant cross-fade is running.
+func is_variant_transitioning() -> bool:
+	return _vt < 1.0
+
+
+## Weather: "" (clear), rain, snow, embers, bubbles, leaves, fireflies, fog, stardust. The old weather fades
+## out, the new one fades in. Unknown ids clear the weather.
+func set_weather(id: String) -> void:
+	_weather.set_weather(id if WEATHER_IDS.has(id) else "")
+
+
+func get_weather() -> String:
+	return _weather.target_kind()
+
+
+func weather_ids() -> Array:
+	return WEATHER_IDS.duplicate()
+
+
+## Current wind (-1..1): gusts drive rain slant, snow / leaf drift and fog flow.
+func get_wind() -> float:
+	return _weather.wind
 
 
 ## Scroll distance in px (parallax) and speed 0..1 (ambient intensity/streaks).
@@ -144,6 +228,8 @@ func set_scroll(px: float, speed01: float = 0.0) -> void:
 		amb.speed01 = _speed
 		var fg: Node2D = h.get_meta("fg")
 		fg.apply_scroll(d)
+	_weather.apply_scroll(d)
+	_weather.speed01 = _speed
 
 
 ## Beat pulse: subtle brightness + scale breathing of the whole world backdrop (strength 0..1, decays fast).
@@ -199,6 +285,30 @@ func _process(delta: float) -> void:
 		var fg: Node2D = h.get_meta("fg")
 		fg.pulse = _pulse
 		fg.fever = _fever
+	if _vt < 1.0:
+		_vt = minf(_vt + delta / VARIANT_TIME, 1.0)
+		var e := _vt * _vt * (3.0 - 2.0 * _vt)
+		_vp = U.lerp_variant(_vp_from, _vp_to, e)
+		_apply_variant()
+	# weather fog lives in the theme shader (low-res pass); it follows the weather layer's fade
+	var f: float = _weather.fog_amount()
+	if absf(f - _fog) > 0.0005:
+		_fog = f
+		for i in 2:
+			(_sv_mat[i] as ShaderMaterial).set_shader_parameter("fog", _fog)
+	if _fog > 0.0:
+		for i in 2:
+			(_sv_mat[i] as ShaderMaterial).set_shader_parameter("wind", _weather.wind)
+
+
+## Pushes the current variant params into the current theme render + sprite tint.
+func _apply_variant() -> void:
+	if _vp.is_empty():
+		return
+	U.apply_variant_params(_sv_mat[_ci], _vp)
+	if _cur != null:
+		_cur.modulate = Color(_vp.tint, _cur.modulate.a)
+	_weather.tint = _vp.tint
 
 
 func _apply_quality(force: bool) -> void:
@@ -225,7 +335,10 @@ func _apply_quality(force: bool) -> void:
 
 func _setup_sv(i: int, id: String, st: Dictionary) -> void:
 	var m: ShaderMaterial = _sv_mat[i]
-	U.apply_bg_params(m, st)
+	U.apply_bg_params(m, st, _variant)
+	if not _vp.is_empty():
+		U.apply_variant_params(m, _vp)
+	m.set_shader_parameter("fog", _fog)
 	m.set_shader_parameter("scroll", _scroll * _scale)
 	m.set_shader_parameter("speed", _speed)
 	m.set_shader_parameter("lod", _quality)

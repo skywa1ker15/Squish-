@@ -10,7 +10,8 @@ const CELL := 64
 
 ## Small 64 px cells (left half, 8 x 8 grid). Ids must match fx_atlas.gdshader.
 enum { GLOW, DISC, SOFT, STAR, SPARKLE, HEART, SQUARE, CAPSULE, BUBBLE, LEAF, FISH, BIRD, BUTTERFLY, SHARD,
-	CLOUD, SNOWFLAKE, STREAK, TAIL, SOFT_RING, CHUNK, DIAMOND, SMOKE, WEDGE, DROP }
+	CLOUD, SNOWFLAKE, STREAK, TAIL, SOFT_RING, CHUNK, DIAMOND, SMOKE, WEDGE, DROP, COIN, FLARE, SHIELD, RAY,
+	CRESCENT }
 ## Ring variants (right half, 256 px): thickness / centre radius in sprite units.
 const RING_T := [0.05, 0.10, 0.18, 0.32]
 

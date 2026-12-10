@@ -12,6 +12,9 @@ const VIGNETTE := preload("res://assets/shaders/vignette.gdshader")
 
 const DAMAGE_TIME := 0.65
 const WIPE_TIME := 0.85
+const SWEEP_TIME := 1.5
+const WARN_TIME := 2.4
+const WARN_BEAT := 0.6
 
 var _rect: Control         # all effects, single pass (draws a full quad or 4 edge strips)
 var _mat: ShaderMaterial
@@ -28,6 +31,9 @@ var _fever := 0.0
 var _fever_shown := 0.0
 var _wipe := -1.0
 var _wipe_col := Color.WHITE
+var _sweep := -1.0
+var _warn_t := 0.0         # boss warning time left
+var _warn_total := 0.0
 var _last_us := 0
 var _was_active := true
 var _view := Vector2(720, 1280)
@@ -108,6 +114,18 @@ func zone_wipe(color: Color) -> void:
 	_mat.set_shader_parameter("wipe_color", color)
 
 
+## Level complete: golden edge glow + a bright light band sweeping diagonally across the screen (~1.5 s).
+func level_complete(color: Color = Color(1.0, 0.92, 0.6)) -> void:
+	_sweep = 0.0
+	_mat.set_shader_parameter("sweep_color", color)
+
+
+## Boss incoming: red edge pulses with crawling hazard stripes (4 beats, ~2.4 s). Edge strips only (cheap).
+func boss_warning(duration: float = WARN_TIME) -> void:
+	_warn_t = maxf(duration, 0.2)
+	_warn_total = _warn_t
+
+
 ## Optional: tint with the theme (slow-mo edge colour leans toward the theme's vignette hue).
 func set_theme(theme_id: String) -> void:
 	var st: Dictionary = ThemeStyles.get_style(theme_id)
@@ -126,6 +144,8 @@ func reset() -> void:
 	_fever = 0.0
 	_fever_shown = 0.0
 	_wipe = -1.0
+	_sweep = -1.0
+	_warn_t = 0.0
 	_apply()
 
 
@@ -145,6 +165,12 @@ func _process(_delta: float) -> void:
 		_wipe += dt / WIPE_TIME
 		if _wipe >= 1.0:
 			_wipe = -1.0
+	if _sweep >= 0.0:
+		_sweep += dt / SWEEP_TIME
+		if _sweep >= 1.0:
+			_sweep = -1.0
+	if _warn_t > 0.0:
+		_warn_t = maxf(_warn_t - dt, 0.0)
 	_slowmo_shown = move_toward(_slowmo_shown, _slowmo, dt * 4.0)
 	_safe_shown = move_toward(_safe_shown, _safe, dt * 3.0)
 	_fever_shown = move_toward(_fever_shown, _fever, dt * 2.5)
@@ -153,7 +179,7 @@ func _process(_delta: float) -> void:
 
 func _apply() -> void:
 	var active := _flash_t > 0.0 or _damage > 0.0 or _slowmo_shown > 0.001 or _safe_shown > 0.001 \
-		or _fever_shown > 0.001 or _wipe >= 0.0
+		or _fever_shown > 0.001 or _wipe >= 0.0 or _sweep >= 0.0 or _warn_t > 0.0
 	_rect.visible = active
 	if not active:
 		if _was_active:
@@ -163,8 +189,10 @@ func _apply() -> void:
 	_was_active = true
 	# edge-only effects -> 4 strips just wide enough for the widest one (widths in shader units of screen width)
 	var edge := -1.0
-	if _flash_t <= 0.0 and _slowmo_shown <= 0.001 and _wipe < 0.0:
+	if _flash_t <= 0.0 and _slowmo_shown <= 0.001 and _wipe < 0.0 and _sweep < 0.0:
 		var ew := 0.0
+		if _warn_t > 0.0:
+			ew = 0.2
 		if _fever_shown > 0.001:
 			ew = 0.068
 		if _safe_shown > 0.001:
@@ -186,9 +214,17 @@ func _apply() -> void:
 	_mat.set_shader_parameter("slowmo", _slowmo_shown)
 	_mat.set_shader_parameter("fever", _fever_shown)
 	_mat.set_shader_parameter("wipe", _wipe)
+	_mat.set_shader_parameter("sweep", _sweep)
+	var w := 0.0
+	if _warn_t > 0.0:
+		# sharp attack, smooth decay per beat; fades in/out over the whole warning
+		var el := fmod(_warn_total - _warn_t, WARN_BEAT) / WARN_BEAT
+		w = pow(1.0 - el, 2.2) * 0.75 + 0.25
+		w *= minf(1.0, _warn_t / 0.3)
+	_mat.set_shader_parameter("warn", w)
 
 
 ## Current values (for tests / debugging).
 func get_state() -> Dictionary:
 	return {"flash": _flash_t, "damage": _damage, "slowmo": _slowmo_shown, "safe": _safe_shown,
-		"fever": _fever_shown, "wipe": _wipe, "visible": _rect.visible}
+		"fever": _fever_shown, "wipe": _wipe, "sweep": _sweep, "warn": _warn_t, "visible": _rect.visible}

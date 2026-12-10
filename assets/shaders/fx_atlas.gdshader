@@ -200,6 +200,52 @@ vec2 cell(int id, vec2 q, float aa) {
 		s = min(s, cone);
 		float sh = mix(1.0, 0.84, smoothstep(0.0, 0.85, length(q - vec2(-0.2, 0.1))));
 		return vec2(sh, fill(s, aa));
+	} else if (id == 24) { // COIN: embossed disc, rim, inner ring, diagonal shine
+		float s = d - 0.9;
+		float sh = mix(1.0, 0.7, smoothstep(-0.2, 0.7, q.x * 0.5 + q.y * 0.8));
+		float rim = smoothstep(-0.17, -0.12, s);
+		sh = mix(sh, 0.62, rim * 0.8);
+		float inner = 1.0 - smoothstep(0.025, 0.025 + aa, abs(d - 0.62));
+		sh = mix(sh, 0.58, inner * 0.7);
+		float shine = 1.0 - smoothstep(0.05, 0.12, abs(q.x + q.y * 0.55 + 0.18));
+		sh = mix(sh, 1.0, shine * (1.0 - rim) * 0.8);
+		// tiny star emblem
+		float st = sd_star5(vec2(q.x, -q.y + 0.03) * 2.6, 0.95, 0.47) / 2.6;
+		sh = mix(sh, 0.66, fill(st, aa) * 0.75);
+		return vec2(sh, fill(s, aa));
+	} else if (id == 25) { // FLARE: hot core + 4 long rays + 4 short diagonal rays (soft, for glints)
+		vec2 a = abs(q);
+		float core = exp(-d * d * 18.0);
+		float r1 = exp(-a.y * 40.0) * (1.0 - smoothstep(0.0, 1.0, a.x)) + exp(-a.x * 40.0) * (1.0 - smoothstep(0.0, 1.0, a.y));
+		vec2 rq = vec2(q.x + q.y, q.x - q.y) * 0.7071;
+		vec2 ra = abs(rq);
+		float r2 = exp(-ra.y * 55.0) * (1.0 - smoothstep(0.0, 0.6, ra.x)) + exp(-ra.x * 55.0) * (1.0 - smoothstep(0.0, 0.6, ra.y));
+		float a2 = core + r1 * 0.85 + r2 * 0.45 + exp(-d * 5.0) * 0.18;
+		return vec2(1.0, clamp(a2, 0.0, 1.0) * (1.0 - smoothstep(0.9, 1.0, d)));
+	} else if (id == 26) { // SHIELD: fresnel rim, faint hex lattice, highlight arc
+		float inside = fill(d - 0.92, aa);
+		float fres = pow(clamp(d / 0.92, 0.0, 1.0), 3.0);
+		vec2 h = q * 2.7;
+		vec2 r = vec2(1.0, 1.732);
+		vec2 ha = mod(h, r) - r * 0.5;
+		vec2 hb = mod(h - r * 0.5, r) - r * 0.5;
+		vec2 g = dot(ha, ha) < dot(hb, hb) ? ha : hb;
+		vec2 ag = abs(g);
+		float hx = max(ag.x, ag.x * 0.5 + ag.y * 0.866);
+		float hexl = (1.0 - smoothstep(0.025, 0.06, abs(hx - 0.5))) * (0.06 + 0.5 * fres);
+		float ang = atan(q.y, q.x);
+		float arc = (1.0 - smoothstep(0.04, 0.04 + aa * 1.5, abs(d - 0.7))) * smoothstep(0.5, 0.0, abs(ang + 2.25));
+		float rim = 1.0 - smoothstep(0.03, 0.03 + aa * 1.5, abs(d - 0.89));
+		float a3 = inside * (0.1 + 0.55 * fres + hexl);
+		return vec2(1.0, clamp(max(max(a3, rim), arc), 0.0, 1.0));
+	} else if (id == 27) { // RAY: soft beam from the origin (-x, thin) outward (+x, wide), fading out
+		float u = (q.x + 1.0) * 0.5;
+		float wdt = 0.06 + 0.5 * u;
+		float a = exp(-q.y * q.y / (wdt * wdt) * 2.0) * smoothstep(0.0, 0.12, u) * (1.0 - smoothstep(0.45, 1.0, u));
+		return vec2(1.0, clamp(a, 0.0, 1.0));
+	} else if (id == 28) { // CRESCENT (moon sliver / slash arc)
+		float s = max(d - 0.9, -(length(q - vec2(0.38, -0.22)) - 0.78));
+		return vec2(1.0, fill(s, aa));
 	}
 	return vec2(1.0, 0.0);
 }
