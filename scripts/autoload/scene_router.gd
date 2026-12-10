@@ -23,6 +23,10 @@ const SCREENS := {
 	"stats": "res://scripts/ui/stats_screen.gd",
 	"settings": "res://scripts/ui/settings_screen.gd",
 	"daily": "res://scripts/ui/daily_screen.gd",
+	# v1.2
+	"world_map": "res://scripts/ui/world_map_screen.gd",
+	"pass": "res://scripts/ui/pass_screen.gd",
+	"shop": "res://scripts/ui/shop_screen.gd",
 }
 const COVER_TIME := 0.34
 const REVEAL_TIME := 0.42
@@ -30,6 +34,7 @@ const REVEAL_TIME := 0.42
 const WIPE_COLORS := {
 	"menu": Color("ff6fa8"), "game": Color("ff6fa8"), "collection": Color("9b6bff"), "themes": Color("5ab8ff"),
 	"missions": Color("3fd8b4"), "stats": Color("ff7a59"), "settings": Color("b07cff"), "daily": Color("ffb52e"),
+	"world_map": Color("3fb8ff"), "pass": Color("ffb31a"), "shop": Color("ff8a3d"),
 }
 
 var current_name := ""

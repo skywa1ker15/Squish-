@@ -439,6 +439,19 @@ func equip(kind: String, id: String) -> void:
 # ------------------------------------------------------------------------------------------------ flags
 
 ## Generic flags (tutorial seen etc.)
+## v1.2: free-form persistent sections owned by feature modules ("adventure", "powerups", "pass", ...).
+## Returns the live dictionary (created on first use and kept by load/migration); call mark_dirty() after
+## changing it. reset_all() clears every section. Values round-trip through JSON: ints come back as ints
+## (see _clean_numbers), nested Dictionaries/Arrays are fine, Vector2/Color are not.
+func section(p_name: String) -> Dictionary:
+	if not (data.get("ext") is Dictionary):
+		data["ext"] = {}
+	var ext: Dictionary = data["ext"]
+	if not (ext.get(p_name) is Dictionary):
+		ext[p_name] = {}
+	return ext[p_name]
+
+
 func get_flag(p_name: String) -> bool:
 	return bool(data.get("flags", {}).get(p_name, false))
 
