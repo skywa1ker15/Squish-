@@ -262,6 +262,8 @@ func _ready() -> void:
 	hud.name = "HUD"
 	add_child(hud)
 	hud.setup(run, player, daily, Save.best_score)
+	if mode == "adventure":
+		hud.score_w.show_best = false
 
 	tutorial = Tutorial.new()
 	tutorial.name = "Tutorial"

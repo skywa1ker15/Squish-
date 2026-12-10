@@ -366,6 +366,7 @@ class ScoreDisplay extends Widget:
 	var _last_tier := -1
 	var _txt := "0"
 	var _best_txt := ""
+	var show_best := true   ## false in adventure (no endless best there)
 	var _streak_txt := ""
 	var _spop := 0.0
 
@@ -421,7 +422,8 @@ class ScoreDisplay extends Widget:
 	func _paint(p: Object) -> void:
 		var by := 100.0
 		var bw := Art.text_width(_best_txt, 24, 700)
-		Art.icon(p, "trophy", Vector2(size.x * 0.5 - bw * 0.5 - 16.0, by), 26.0, Art.C_LEMON)
+		if show_best:
+			Art.icon(p, "trophy", Vector2(size.x * 0.5 - bw * 0.5 - 16.0, by), 26.0, Art.C_LEMON)
 		var tier_cols := [Art.C_SKY, Color("ffb020"), Art.C_CORAL, Art.C_PINK, Art.C_GRAPE]
 		var sc := Vector2(size.x * 0.5, 136.0)
 		var sw := 0.0
@@ -436,7 +438,8 @@ class ScoreDisplay extends Widget:
 		if _nb > 0.0:
 			col_txt = Color.WHITE.lerp(Art.C_LEMON, 0.5 + 0.5 * sin(_t * 14.0))
 		Art.text(p, Vector2(size.x * 0.5, 46.0), _txt, 70, col_txt, 14, Color(0.29, 0.1, 0.27, 0.95), 700, 1.0)
-		Art.text(p, Vector2(size.x * 0.5 + 12.0, by), _best_txt, 24, Color(1, 1, 1, 0.95), 8, Color(0.29, 0.1, 0.27, 0.85), 700)
+		if show_best:
+			Art.text(p, Vector2(size.x * 0.5 + 12.0, by), _best_txt, 24, Color(1, 1, 1, 0.95), 8, Color(0.29, 0.1, 0.27, 0.85), 700)
 		if streak_tier > 0:
 			Art.text(p, sc + Vector2(12, 0), _streak_txt, 22, Color.WHITE, 5, Color(0.25, 0.06, 0.2, 0.7), 700)
 
